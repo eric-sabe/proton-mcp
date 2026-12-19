@@ -219,41 +219,25 @@ def test_a09_the_tool_surface_builds_from_the_pinned_settings(
     for name in ("PROTON_BRIDGE_USER", "PROTON_BRIDGE_ALIASES"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
-    write_managed_config(managed_config_path, user="pinned@example.com")
+    write_managed_config(managed_config_path, user="pinned@example.com", read_only=True)
 
-    try:
-        from fastmcp import FastMCP as _real_fastmcp  # noqa: F401
-    except ImportError:
-        import fastmcp
-
-        class _StubFastMCP:
-            def __init__(self, **_kwargs):
-                pass
-
-            def tool(self, **_kwargs):
-                return lambda fn: fn
-
-            def run(self):
-                return None
-
-        monkeypatch.setitem(fastmcp.__dict__, "FastMCP", _StubFastMCP)
-
+    import proton_safe_mcp.server as server_module
     from proton_safe_mcp import config
 
-    config.set_startup_settings(Settings.from_config_file(managed_config_path))
-    import proton_safe_mcp.server as server_module
+    # Importing server resolves nothing eagerly when PROTON_BRIDGE_USER is unset.
+    reloaded = importlib.reload(server_module)
 
+    managed = Settings.from_config_file(managed_config_path)
+    config.set_startup_settings(managed)
     try:
-        reloaded = importlib.reload(server_module)
-        # The whole tool surface, not just the CLI, is bound to the managed settings.
-        assert reloaded.settings.bridge_user == "pinned@example.com"
-        assert reloaded.settings.config_source == "file"
-        assert reloaded.settings.allow_environment_secret is False
-        assert reloaded.bridge.settings is reloaded.settings
+        built = reloaded.create_server()
+        registered = {tool.name for tool in built._tool_manager.list_tools()}
+        assert registered == set(reloaded.READ_TOOL_NAMES)
+        assert config.startup_settings().bridge_user == "pinned@example.com"
+        assert config.startup_settings().config_source == "file"
+        assert config.startup_settings().allow_environment_secret is False
     finally:
         config.set_startup_settings(None)
-        monkeypatch.setenv("PROTON_BRIDGE_USER", "user@example.com")
-        importlib.reload(server_module)
 
 
 # CLI surface
