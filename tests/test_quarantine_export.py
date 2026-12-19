@@ -286,7 +286,6 @@ def test_save_message_pdf_renders_html_receipt_without_network_or_hidden_injecti
         raise AssertionError("Outbound network socket opened while rendering email PDF")
 
     monkeypatch.setattr(socket, "create_connection", _forbid_network)
-    monkeypatch.setattr(socket.socket, "connect", _forbid_network)
     monkeypatch.setattr(urllib.request, "urlopen", _forbid_network)
 
     html_receipt = (
@@ -316,18 +315,20 @@ def test_save_message_pdf_renders_html_receipt_without_network_or_hidden_injecti
     srv = create_server(settings)
 
     async def _export_receipt() -> dict[str, Any]:
-        async with Client(srv) as client:
-            # Verify destination/path overrides are rejected by strict schema.
-            bad = await client.call_tool(
-                "save_message_pdf",
-                {"uid": "88", "path": "/tmp/escape.pdf"},
-            )
-            assert bad.is_error is True
-            assert "extra_forbidden" in bad.content[0].text
+        with monkeypatch.context() as loop_mp:
+            loop_mp.setattr(socket.socket, "connect", _forbid_network)
+            async with Client(srv) as client:
+                # Verify destination/path overrides are rejected by strict schema.
+                bad = await client.call_tool(
+                    "save_message_pdf",
+                    {"uid": "88", "path": "/tmp/escape.pdf"},
+                )
+                assert bad.is_error is True
+                assert "extra_forbidden" in bad.content[0].text
 
-            ok = await client.call_tool("save_message_pdf", {"uid": "88", "folder": "INBOX"})
-            assert not ok.is_error
-            return ok.structured_content
+                ok = await client.call_tool("save_message_pdf", {"uid": "88", "folder": "INBOX"})
+                assert not ok.is_error
+                return ok.structured_content
 
     exported = asyncio.run(_export_receipt())
     saved_path = Path(exported["saved_path"])

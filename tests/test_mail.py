@@ -147,7 +147,7 @@ class InMemoryIMAP:
                     f"{uid_str} (UID {uid_str} RFC822.SIZE {len(raw)} FLAGS ({flags_str}))".encode()
                 ]
             if spec.startswith("(BODY.PEEK[HEADER.FIELDS"):
-                msg = BytesParser(policy=policy.default).parsebytes(raw)
+                msg = BytesParser(policy=policy.compat32).parsebytes(raw, headersonly=True)
                 hdr_lines = []
                 for name in ("From", "To", "Cc", "Subject", "Date", "Message-ID", "References"):
                     val = msg.get(name)
@@ -223,7 +223,7 @@ class InMemoryIMAP:
     ) -> list[str]:
         results: list[str] = []
         for uid_str, (raw, flags) in folder_store.items():
-            msg = BytesParser(policy=policy.default).parsebytes(raw)
+            msg = BytesParser(policy=policy.compat32).parsebytes(raw)
             lower_flags = {f.lower() for f in flags}
             idx = 0
             ok = True

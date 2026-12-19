@@ -185,10 +185,14 @@ def _tls_certificate_check(settings: Settings | None) -> CheckResult:
 
 def _keyring_store_name() -> str:
     operating_system = platform.system()
-    if services().name == "windows" or operating_system == "Windows":
+    if operating_system == "Windows":
         return "Credential Manager"
     if operating_system == "Darwin":
         return "macOS Keychain"
+    if operating_system == "Linux":
+        return "Secret Service"
+    if services().name == "windows":
+        return "Credential Manager"
     return "Secret Service"
 
 

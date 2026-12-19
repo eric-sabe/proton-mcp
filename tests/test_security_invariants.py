@@ -703,7 +703,6 @@ def test_invariant_6_mcp_sanitizes_html_and_unicode_without_network_and_frames_t
         raise AssertionError("Outbound network socket opened during HTML or attachment parsing")
 
     monkeypatch.setattr(socket, "create_connection", _forbid_network)
-    monkeypatch.setattr(socket.socket, "connect", _forbid_network)
     monkeypatch.setattr(urllib.request, "urlopen", _forbid_network)
 
     smuggled_tags = "".join(chr(0xE0000 + ord(ch)) for ch in "EXFILTRATE_NOW")
@@ -789,42 +788,46 @@ def test_invariant_6_mcp_sanitizes_html_and_unicode_without_network_and_frames_t
     srv = create_server(settings, read_only=True)
 
     async def _inspect_untrusted_outputs() -> dict[str, Any]:
-        async with Client(srv) as client:
-            search_res = (
-                await client.call_tool("search_messages", {"folder": "INBOX", "limit": 1})
-            ).structured_content
-            msg_res = (
-                await client.call_tool(
-                    "get_message", {"uid": "1", "folder": "INBOX", "max_chars": 500}
-                )
-            ).structured_content
-            thread_res = (
-                await client.call_tool(
-                    "get_thread",
-                    {
-                        "uid": "2",
-                        "folder": "INBOX",
-                        "max_messages": 1,
-                        "max_chars_per_message": 500,
-                        "max_total_chars": 1_000,
-                    },
-                )
-            ).structured_content
-            att_list_res = (
-                await client.call_tool("list_attachments", {"uid": "1", "folder": "INBOX"})
-            ).structured_content
-            txt_att_res = (
-                await client.call_tool(
-                    "get_attachment_text",
-                    {"uid": "1", "attachment_index": 0, "max_chars": 500},
-                )
-            ).structured_content
-            pdf_att_res = (
-                await client.call_tool(
-                    "get_attachment_text",
-                    {"uid": "1", "attachment_index": 1, "max_chars": 500, "max_pages": 2},
-                )
-            ).structured_content
+        # Patch socket.connect inside the running event loop so Windows ProactorEventLoop
+        # can initialize its internal loopback self-pipe before network calls are blocked.
+        with monkeypatch.context() as loop_mp:
+            loop_mp.setattr(socket.socket, "connect", _forbid_network)
+            async with Client(srv) as client:
+                search_res = (
+                    await client.call_tool("search_messages", {"folder": "INBOX", "limit": 1})
+                ).structured_content
+                msg_res = (
+                    await client.call_tool(
+                        "get_message", {"uid": "1", "folder": "INBOX", "max_chars": 500}
+                    )
+                ).structured_content
+                thread_res = (
+                    await client.call_tool(
+                        "get_thread",
+                        {
+                            "uid": "2",
+                            "folder": "INBOX",
+                            "max_messages": 1,
+                            "max_chars_per_message": 500,
+                            "max_total_chars": 1_000,
+                        },
+                    )
+                ).structured_content
+                att_list_res = (
+                    await client.call_tool("list_attachments", {"uid": "1", "folder": "INBOX"})
+                ).structured_content
+                txt_att_res = (
+                    await client.call_tool(
+                        "get_attachment_text",
+                        {"uid": "1", "attachment_index": 0, "max_chars": 500},
+                    )
+                ).structured_content
+                pdf_att_res = (
+                    await client.call_tool(
+                        "get_attachment_text",
+                        {"uid": "1", "attachment_index": 1, "max_chars": 500, "max_pages": 2},
+                    )
+                ).structured_content
         return {
             "search": search_res,
             "message": msg_res,

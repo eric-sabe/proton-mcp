@@ -257,11 +257,11 @@ def _parse_message_sort_date(date_text: str) -> tuple[int, datetime.datetime]:
 
 
 def _render_message_envelope_and_body(message: Message, bounded_body: str) -> tuple[str, str, str]:
-    from_hdr = _clean_header(message.get("From"))
-    to_hdr = _clean_header(message.get("To"))
-    cc_hdr = _clean_header(message.get("Cc"))
-    reply_to_hdr = _clean_header(message.get("Reply-To"))
-    subject_hdr = _clean_header(message.get("Subject"))
+    from_hdr = _clean_header(_header_text(message, "From"))
+    to_hdr = _clean_header(_header_text(message, "To"))
+    cc_hdr = _clean_header(_header_text(message, "Cc"))
+    reply_to_hdr = _clean_header(_header_text(message, "Reply-To"))
+    subject_hdr = _clean_header(_header_text(message, "Subject"))
     date_hdr = _clean_header(_header_text(message, "Date"))
     message_id = _threadable_message_id(message)
 
@@ -795,11 +795,11 @@ class ProtonBridgeClient:
             self._select(client, folder)
             message, _flags = self._fetch_message_and_flags(client, uid)
 
-        from_hdr = _clean_header(message.get("From"))
-        to_hdr = _clean_header(message.get("To"))
-        cc_hdr = _clean_header(message.get("Cc"))
-        reply_to_hdr = _clean_header(message.get("Reply-To"))
-        subject_hdr = _clean_header(message.get("Subject"))
+        from_hdr = _clean_header(_header_text(message, "From"))
+        to_hdr = _clean_header(_header_text(message, "To"))
+        cc_hdr = _clean_header(_header_text(message, "Cc"))
+        reply_to_hdr = _clean_header(_header_text(message, "Reply-To"))
+        subject_hdr = _clean_header(_header_text(message, "Subject"))
         date_hdr = _clean_header(_header_text(message, "Date"))
         message_id = _threadable_message_id(message)
         auth = parse_authentication_results(message)
@@ -1301,10 +1301,10 @@ class ProtonBridgeClient:
         size_match = _RFC822_SIZE_RE.search(metadata)
         return {
             "uid": uid_str,
-            "from": _clean_header(message.get("From")),
-            "to": _clean_header(message.get("To")),
-            "cc": _clean_header(message.get("Cc")),
-            "subject": _clean_header(message.get("Subject")),
+            "from": _clean_header(_header_text(message, "From")),
+            "to": _clean_header(_header_text(message, "To")),
+            "cc": _clean_header(_header_text(message, "Cc")),
+            "subject": _clean_header(_header_text(message, "Subject")),
             "date": _clean_header(_header_text(message, "Date")),
             "message_id": _threadable_message_id(message),
             "unread": "\\seen" not in flags,
