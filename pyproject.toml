@@ -5,18 +5,23 @@ build-backend = "hatchling.build"
 [project]
 name = "proton-safe-mcp"
 dynamic = ["version"]
-description = "Client-agnostic Proton Mail MCP server with safe reads, bounded attachment text extraction, and draft creation and revision"
+description = "Hardened local Proton Mail Bridge MCP server over loopback IMAP"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
 license-files = ["LICENSE"]
-authors = [{ name = "Francois Bossiere" }]
-keywords = ["mcp", "proton", "protonmail", "proton-bridge", "imap", "llm", "ai-agents", "security"]
+authors = [
+  { name = "Francois Bossiere" },
+  { name = "Eric Sabe" },
+]
+keywords = ["mcp", "proton", "protonmail", "proton-bridge", "imap", "security"]
 classifiers = [
   "Development Status :: 5 - Production/Stable",
   "Environment :: Console",
   "Intended Audience :: Developers",
   "License :: OSI Approved :: MIT License",
+  "Operating System :: MacOS :: MacOS X",
+  "Operating System :: Microsoft :: Windows",
   "Operating System :: POSIX :: Linux",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3.11",
@@ -28,52 +33,30 @@ classifiers = [
   "Typing :: Typed",
 ]
 dependencies = [
-  "authlib>=1.9.1",
-  "certifi>=2026.10.23",
-  "dnspython>=2.9.2",
-  "fastmcp==4.2.9",
-  "filelock>=4.6.1",
+  "fastmcp-slim[mcp]==4.2.9",
+  "filelock>=4.6.1,<5",
   "keyring>=25.6,<26",
-  "msgpack>=1.2.3",
-  "joserfc>=1.7.6",
-  "opentelemetry-api>=1.45.2",
+  "pydantic>=2.14,<3",
   "pypdf>=7.2.0,<8",
 ]
 
 [project.urls]
-Homepage = "https://github.com/fbossiere/proton-safe-mcp"
-Repository = "https://github.com/fbossiere/proton-safe-mcp"
-Issues = "https://github.com/fbossiere/proton-safe-mcp/issues"
-Documentation = "https://fbossiere.github.io/proton-safe-mcp/"
-Changelog = "https://github.com/fbossiere/proton-safe-mcp/blob/main/CHANGELOG.md"
-Security = "https://github.com/fbossiere/proton-safe-mcp/blob/main/SECURITY.md"
+Homepage = "https://github.com/eric-sabe/proton-mcp"
+Repository = "https://github.com/eric-sabe/proton-mcp"
+Issues = "https://github.com/eric-sabe/proton-mcp/issues"
 
 [project.optional-dependencies]
 dev = [
+  "fastmcp-slim[client]==4.2.9",
   "pytest>=9.0.3,<10",
   "pytest-cov>=6.2,<8",
   "ruff>=0.12,<0.18",
   "mypy>=1.14,<3",
   "pip-audit>=2.9,<3",
 ]
-docs = [
-  "mkdocs-material>=9.6,<10",
-]
-# Desktop assistant only. The MCP server, its CLI and the whole test suite run
-# without Qt, so PyPI users of the server never pull these in.
-desktop = [
-  "PySide6-Essentials>=6.7,<7",
-]
-packaging = [
-  "pyinstaller>=6.10,<8",
-  "setuptools>=84.1.0",
-]
 
 [project.scripts]
 proton-safe-mcp = "proton_safe_mcp.cli:main"
-
-[project.gui-scripts]
-proton-safe-assistant = "proton_safe_mcp.desktop.app:main"
 
 [tool.hatch.version]
 path = "src/proton_safe_mcp/__init__.py"
@@ -81,29 +64,16 @@ path = "src/proton_safe_mcp/__init__.py"
 [tool.hatch.build.targets.wheel]
 packages = ["src/proton_safe_mcp"]
 
-# The plugin resources ship inside the wheel so the assistant renders a managed plugin
-# from the exact revision it was built with. Nothing is fetched from `main` at install time.
-[tool.hatch.build.targets.wheel.force-include]
-"plugins/proton-safe" = "proton_safe_mcp/plugin_resources"
-
 [tool.hatch.build.targets.sdist]
 include = [
   "/src",
   "/tests",
-  "/packaging",
-  "/plugins",
-  "/.agents",
-  "/.github",
-  "/docs",
+  "/AUDIT.md",
+  "/CHANGES.md",
   "/CHANGELOG.md",
-  "/CONTRIBUTING.md",
-  "/glama.json",
   "/LICENSE",
-  "/llms-install.md",
-  "/mkdocs.yml",
   "/README.md",
   "/SECURITY.md",
-  "/server.json",
   "/pyproject.toml",
   "/uv.lock",
 ]

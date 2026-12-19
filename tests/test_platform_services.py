@@ -747,7 +747,6 @@ def test_each_platform_module_imports_where_the_other_platform_runs():
         "for name in ('fcntl', 'pwd', 'grp', 'termios'):\n"
         "    sys.modules[name] = None\n"
         "from proton_safe_mcp.platform_services.posix import PosixServices\n"
-        "from proton_safe_mcp.onboarding import inventory\n"
         "print(PosixServices.name)\n"
     )
     result = subprocess.run(  # noqa: S603 - this interpreter, a fixed argv, no shell

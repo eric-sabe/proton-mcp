@@ -257,9 +257,5 @@ def test_a17_the_engine_imports_and_runs_without_qt(monkeypatch):
         "proton_safe_mcp.doctor",
         "proton_safe_mcp.mail",
         "proton_safe_mcp.secrets",
-        "proton_safe_mcp.onboarding.service",
-        "proton_safe_mcp.onboarding.runtime",
-        "proton_safe_mcp.onboarding.plugin_assets",
-        "proton_safe_mcp.onboarding.clients.openai_local",
     ):
         importlib.reload(importlib.import_module(module))
