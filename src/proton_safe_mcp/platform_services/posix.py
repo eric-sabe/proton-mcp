@@ -1,9 +1,7 @@
-"""The Linux implementation, which keeps the validations the project already had.
+"""POSIX paths, file permissions, session inspection, and process handling.
 
-Nothing in here is new behaviour. ``0700``/``0600``, ``getuid`` ownership and
-``O_NOFOLLOW`` are the guarantees the Ubuntu package was reviewed and tested against,
-so they are preserved exactly rather than generalised into something weaker that both
-platforms could satisfy.
+``0700``/``0600``, ``getuid`` ownership, and ``O_NOFOLLOW`` keep local state and
+configuration files private to the current POSIX account on macOS and Linux.
 """
 
 from __future__ import annotations
@@ -13,9 +11,10 @@ import os
 import platform
 import select
 import stat
+import sys
 import tempfile
 from pathlib import Path, PurePath, PurePosixPath
-from typing import IO, Any, ClassVar, Final
+from typing import IO, Any, ClassVar, Final, cast
 
 from .base import (
     LineReader,
@@ -47,14 +46,20 @@ class PosixLineReader(LineReader):
             self._stream.close()
 
 
+class _PosixApprovedKeyringModules:
+    def __get__(self, instance: object, owner: type[object] | None = None) -> frozenset[str]:
+        current_platform: str = sys.platform
+        if current_platform == "darwin":
+            return frozenset({"keyring.backends.macOS"})
+        return frozenset({"keyring.backends.SecretService"})
+
+
 class PosixServices(PlatformServices):
-    """Linux paths, permissions, session and process handling."""
+    """POSIX paths, permissions, session, and process handling for macOS and Linux."""
 
     name: ClassVar[str] = "posix"
     executable_suffix: ClassVar[str] = ""
-    approved_keyring_modules: ClassVar[frozenset[str]] = frozenset(
-        {"keyring.backends.SecretService"}
-    )
+    approved_keyring_modules: ClassVar[frozenset[str]] = cast(Any, _PosixApprovedKeyringModules())
     managed_environment_names: ClassVar[tuple[str, ...]] = (
         "DBUS_SESSION_BUS_ADDRESS",
         "HOME",
@@ -78,7 +83,7 @@ class PosixServices(PlatformServices):
     )
     path_flavour: ClassVar[type[PurePath]] = PurePosixPath
 
-    # -- known folders -----------------------------------------------------------
+    # Known folders
 
     @staticmethod
     def _xdg(variable: str, fallback: str) -> Path:
@@ -96,7 +101,7 @@ class PosixServices(PlatformServices):
     def data_dir(self) -> Path:
         return self._xdg("XDG_DATA_HOME", ".local/share") / "proton-safe-mcp"
 
-    # -- private storage ---------------------------------------------------------
+    # Private storage
 
     def ensure_private_directory(self, directory: Path) -> None:
         directory.mkdir(mode=_PRIVATE_DIR_MODE, parents=True, exist_ok=True)
@@ -235,7 +240,7 @@ class PosixServices(PlatformServices):
         except OSError:
             return False
 
-    # -- session -----------------------------------------------------------------
+    # Session inspection
 
     def session_facts(self) -> SessionFacts:
         elevated = os.geteuid() == 0
@@ -258,7 +263,7 @@ class PosixServices(PlatformServices):
         # Another Linux is not refused; the assistant just says what was validated.
         return "pass" if validated else "warn", label
 
-    # -- executables and processes -----------------------------------------------
+    # Executables and processes
 
     def is_executable_file(self, path: Path) -> bool:
         try:
@@ -274,10 +279,8 @@ class PosixServices(PlatformServices):
 
     def try_lock(self, descriptor: int) -> bool:
         """``flock``, which the kernel drops when this process ends, however it ends."""
-        # Imported here, not at the top: Windows imports this module too — the client
-        # inventory reaches it, and so do the tests — and `fcntl` does not exist there.
-        # This mirrors how the Windows module reads its own Win32 names through getattr
-        # so that it stays importable, and type-checkable, on Linux.
+        # Imported inside the method because Windows tests import this module and
+        # `fcntl` does not exist on Windows.
         import fcntl
 
         try:

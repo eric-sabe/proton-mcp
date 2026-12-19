@@ -149,9 +149,12 @@ class _InMemoryKeyring(keyring.backend.KeyringBackend):
             raise keyring.errors.PasswordDeleteError("absent")
 
 
-_InMemoryKeyring.__module__ = (
-    "keyring.backends.Windows" if sys.platform == "win32" else "keyring.backends.SecretService"
-)
+if sys.platform == "win32":
+    _InMemoryKeyring.__module__ = "keyring.backends.Windows"
+elif sys.platform == "darwin":
+    _InMemoryKeyring.__module__ = "keyring.backends.macOS"
+else:
+    _InMemoryKeyring.__module__ = "keyring.backends.SecretService"
 
 
 @pytest.fixture

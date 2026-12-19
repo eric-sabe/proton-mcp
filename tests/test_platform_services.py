@@ -8,8 +8,8 @@ another account, whether a launcher may be executed, which credential-store entr
 self-test must clean up. That logic runs here on every platform, because a rule only
 checked on the machine where it is hard to reproduce is a rule nobody checks.
 
-The second runs the real Windows file sequencing — atomic replacement, the refusal to
-read through a redirection, the identity check that stands in for ``O_NOFOLLOW`` — with
+The second runs the real Windows file sequencing (atomic replacement, the refusal to
+read through a redirection, and the identity check that stands in for ``O_NOFOLLOW``) with
 only the Win32 calls replaced. The sequence is the part that can be wrong; the calls
 themselves are exercised by the Windows job in CI.
 """
@@ -54,7 +54,7 @@ def is_private(descriptor: str) -> bool:
     return assess_privacy(descriptor, user_sid=USER_SID).private
 
 
-# -- access control lists ---------------------------------------------------------
+# Access control lists
 
 
 def test_the_dacl_this_product_writes_grants_nobody_else_and_blocks_inheritance():
@@ -202,7 +202,7 @@ def test_a_descriptor_that_cannot_be_read_is_never_private():
         assert not report.private, descriptor
 
 
-# -- what each platform will launch ------------------------------------------------
+# What each platform will launch
 
 
 def test_windows_refuses_the_launcher_scripts_a_package_manager_creates(tmp_path):
@@ -234,7 +234,7 @@ def test_an_absolute_path_is_judged_by_the_platform_it_belongs_to():
     assert not windows.is_absolute_path("")
 
 
-# -- the environment a child process receives --------------------------------------
+# Environment passed to a child process
 
 
 @pytest.mark.parametrize("platform", [PosixServices(), WindowsServices()], ids=["posix", "windows"])
@@ -270,7 +270,7 @@ def test_a_windows_child_is_started_without_a_console_window():
     assert options["creationflags"] & 0x00000200, "CREATE_NEW_PROCESS_GROUP"
 
 
-# -- the credential store ----------------------------------------------------------
+# Credential store policy
 
 
 def test_the_windows_self_test_cleans_up_the_compound_entry_too():
@@ -321,12 +321,15 @@ def test_a_chained_backend_is_configured_through_its_members():
     assert inner.persist == "local machine"
 
 
-def test_each_platform_approves_only_its_own_credential_store():
+def test_each_platform_approves_only_its_own_credential_store(monkeypatch):
     assert WindowsServices().approved_keyring_modules == {"keyring.backends.Windows"}
+    monkeypatch.setattr(sys, "platform", "darwin")
+    assert PosixServices().approved_keyring_modules == {"keyring.backends.macOS"}
+    monkeypatch.setattr(sys, "platform", "linux")
     assert PosixServices().approved_keyring_modules == {"keyring.backends.SecretService"}
 
 
-# -- Windows private storage, with only the Win32 calls replaced --------------------
+# Windows private storage, with only the Win32 calls replaced
 
 
 @pytest.fixture
@@ -606,7 +609,7 @@ def test_an_elevated_windows_session_is_reported_so_the_setup_can_refuse(
     assert facts.kind == "Windows"
 
 
-# -- selection --------------------------------------------------------------------
+# Platform selection
 
 
 def test_this_process_resolves_the_services_for_the_system_it_runs_on():
@@ -640,7 +643,7 @@ def test_pure_windows_paths_are_used_for_windows_path_questions():
     assert os.name != "nt" or services().path_flavour is PureWindowsPath
 
 
-# -- reading a child that floods its output ----------------------------------------
+# Reading a child that floods its output
 
 
 def _flooding_child(megabytes: int):
@@ -735,7 +738,7 @@ def test_each_platform_module_imports_where_the_other_platform_runs():
 
     The client inventory reaches into the POSIX module, and these tests import both
     directly. A Unix-only import at the top of the POSIX module therefore does not fail
-    on Windows when that code runs — it fails at collection, before anything runs at all.
+    on Windows when that code runs; it fails at collection, before anything runs at all.
     The Windows module has the mirror problem and answers it by reading its Win32 names
     through getattr; this proves the POSIX one holds up under the same treatment.
     """

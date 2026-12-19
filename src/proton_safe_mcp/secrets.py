@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import os
+import sys
 from dataclasses import dataclass
 from typing import Final, Literal
 
@@ -19,8 +20,8 @@ SERVICE_NAME = "proton-safe-mcp"
 
 # The self-test never touches the service that holds the real credential. On Windows,
 # writing under the same service name would make Credential Manager move an existing
-# entry to a compound target to resolve the account collision — a real credential
-# displaced by a diagnostic. A separate service cannot do that on either platform.
+# entry to a compound target to resolve the account collision, displacing a real
+# credential during diagnostics. A separate service prevents that on every platform.
 PROBE_SERVICE_NAME: Final = f"{SERVICE_NAME}-selftest"
 
 # Written and removed by the assistant's own keyring self-test. It is never a credential.
@@ -65,7 +66,7 @@ def _configured_backend() -> object:
 def store_bridge_password(user: str, password: str) -> None:
     if not password:
         raise ConfigurationError("The Bridge password cannot be empty")
-    _configured_backend()
+    require_managed_keyring()
     keyring.set_password(SERVICE_NAME, user, password)
 
 
@@ -95,16 +96,21 @@ def has_bridge_password(user: str) -> bool:
     return read_bridge_password(user) is not None
 
 
-def get_bridge_password(user: str, *, allow_environment: bool = True) -> str:
-    """Return the Bridge credential.
+def get_bridge_password(user: str, *, allow_environment: bool = False) -> str:
+    """Return the Bridge credential from an approved OS keychain backend.
 
-    ``allow_environment`` keeps the historic ``PROTON_BRIDGE_PASSWORD`` fallback, which is
-    useful for isolated containers. The managed setup passes ``False``: it uses the keyring
-    and nothing else, so a stray variable can neither substitute for nor shadow it.
+    ``allow_environment`` is retained as an ignored keyword for caller compatibility;
+    environment secret variables are forbidden across every configuration source.
     """
-    password = (
-        os.environ.get("PROTON_BRIDGE_PASSWORD") if allow_environment else None
-    ) or keyring.get_password(SERVICE_NAME, user)
+    del allow_environment
+    if "PROTON_BRIDGE_PASSWORD" in os.environ or "PROTON_BRIDGE_PASS" in os.environ:
+        raise ConfigurationError(
+            "Bridge password environment variables are forbidden; store the credential in the OS "
+            "keychain with `proton-safe-mcp setup`",
+            code="ENV_SECRET_FORBIDDEN",
+        )
+    require_managed_keyring()
+    password = keyring.get_password(SERVICE_NAME, user)
     if not password:
         raise ConfigurationError(
             "No Proton Bridge password found. Run `proton-safe-mcp setup` first.",
@@ -114,12 +120,7 @@ def get_bridge_password(user: str, *, allow_environment: bool = True) -> str:
 
 
 def approved_backend_available() -> bool:
-    """Whether this installation actually ships a usable approved backend.
-
-    A packaged build resolves keyring backends dynamically, so a missing module would
-    otherwise look exactly like a session with no credential store. Telling the two
-    apart is what makes a packaging defect visible instead of blamed on the user.
-    """
+    """Whether this installation ships a usable approved OS credential backend."""
     if services().name == "windows":
         try:
             import keyring.backends.Windows as windows_backend
@@ -128,12 +129,21 @@ def approved_backend_available() -> bool:
         # The backend imports on any platform but records why it cannot work; an empty
         # trap is the only proof that its Credential Manager bindings really shipped.
         return not getattr(windows_backend, "missing_deps", True)
+    current_platform: str = sys.platform
+    if current_platform == "darwin":
+        try:
+            import keyring.backends.macOS as macos_backend
+        except ImportError:
+            return False
+        return not getattr(macos_backend, "missing_deps", False)
     try:
         import keyring.backends.SecretService  # noqa: F401
-        import secretstorage
+
+        secretstorage = __import__("secretstorage")
     except ImportError:
         return False
-    return getattr(secretstorage, "__version_tuple__", (0,)) >= (3, 2)
+    version_tuple: tuple[int, ...] = getattr(secretstorage, "__version_tuple__", (0,))
+    return version_tuple >= (3, 2)
 
 
 def secret_service_backend_available() -> bool:
