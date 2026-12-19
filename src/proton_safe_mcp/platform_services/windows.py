@@ -60,8 +60,8 @@ _TOKEN_ELEVATION: Final = 20
 _CREATE_NEW_PROCESS_GROUP: Final = 0x00000200
 _CREATE_NO_WINDOW: Final = 0x08000000
 
-# Windows-only open flags. Read through ``getattr`` so this module stays importable — and
-# type-checkable — on the Linux machine where most of it is developed and tested.
+# Windows-only open flags. Read through ``getattr`` so this module stays importable and
+# type-checkable on the Linux or macOS machine where it is developed and tested.
 _O_BINARY: Final = getattr(os, "O_BINARY", 0)
 _O_NOINHERIT: Final = getattr(os, "O_NOINHERIT", 0)
 
@@ -319,8 +319,8 @@ def describe_security(path: Path) -> str:
 def apply_private_dacl(path: Path, *, directory: bool) -> None:
     """Replace the path's DACL with one private to this account.
 
-    The new DACL is protected, so a parent directory someone widened — a shared drive,
-    a profile with inherited permissions — cannot grant access to this product's files.
+    The new DACL is protected, so a parent directory someone widened (a shared drive or
+    a profile with inherited permissions) cannot grant access to this product's files.
     """
     windll = _require_windows()
     user_sid = current_user_sid()
@@ -479,7 +479,7 @@ class WindowsServices(PlatformServices):
     client_command_environment: ClassVar[tuple[str, ...]] = managed_environment_names
     path_flavour: ClassVar[type[PurePath]] = PureWindowsPath
 
-    # -- known folders -----------------------------------------------------------
+    # Known folders
 
     def _product_root(self) -> Path:
         return known_folder() / PRODUCT_FOLDER
@@ -497,7 +497,7 @@ class WindowsServices(PlatformServices):
         """Where the installer puts the program, for this user only."""
         return known_folder() / "Programs" / PRODUCT_FOLDER
 
-    # -- private storage ---------------------------------------------------------
+    # Private storage
 
     def ensure_private_directory(self, directory: Path) -> None:
         if _is_reparse_point(directory):
@@ -660,7 +660,7 @@ class WindowsServices(PlatformServices):
         except OSError:
             return False
 
-    # -- session -----------------------------------------------------------------
+    # Session
 
     def session_facts(self) -> SessionFacts:
         return SessionFacts("Windows", is_elevated())
@@ -677,7 +677,7 @@ class WindowsServices(PlatformServices):
             return "fail", label
         return "pass", label
 
-    # -- executables and processes -----------------------------------------------
+    # Executables and processes
 
     def is_executable_file(self, path: Path) -> bool:
         try:
@@ -715,7 +715,7 @@ class WindowsServices(PlatformServices):
             return False
         return True
 
-    # -- keyring -----------------------------------------------------------------
+    # Keyring
 
     def configure_keyring(self, backend: object) -> None:
         """Pin Credential Manager persistence to this computer.

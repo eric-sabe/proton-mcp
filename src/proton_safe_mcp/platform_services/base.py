@@ -2,7 +2,7 @@
 
 The mail engine, the tool limits, the draft rules and the whole onboarding flow are
 shared. Only five things are implemented per platform, because in each of them the
-operating system — not this project — decides what is actually safe:
+operating system (and not this project) decides what is safe:
 
 * where a user's own configuration, state and data belong;
 * how a file is made private to one account, and how that is verified;
@@ -125,7 +125,7 @@ class PlatformServices(ABC):
     #: This platform's path rules, used to judge a configured string.
     path_flavour: ClassVar[type[PurePath]]
 
-    # -- known folders -----------------------------------------------------------
+    # Known folders
 
     @abstractmethod
     def config_dir(self) -> Path:
@@ -143,7 +143,7 @@ class PlatformServices(ABC):
     def data_dir(self) -> Path:
         """This account's directory for the managed plugin and its local marketplace."""
 
-    # -- private storage ---------------------------------------------------------
+    # Private storage
 
     @abstractmethod
     def ensure_private_directory(self, directory: Path) -> None:
@@ -197,7 +197,7 @@ class PlatformServices(ABC):
     def append_to_private_file(self, path: Path, data: bytes) -> None:
         """Append to an existing private file without following a redirection."""
 
-    # -- session -----------------------------------------------------------------
+    # Session
 
     @abstractmethod
     def session_facts(self) -> SessionFacts:
@@ -214,7 +214,7 @@ class PlatformServices(ABC):
         The label carries a product name and a version, never a machine or account name.
         """
 
-    # -- executables and processes -----------------------------------------------
+    # Executables and processes
 
     @abstractmethod
     def is_executable_file(self, path: Path) -> bool:
@@ -237,12 +237,12 @@ class PlatformServices(ABC):
         """Take an exclusive lock on an open file, or return False without waiting.
 
         The lock is held by the process, not by the file's contents, so the operating
-        system releases it however the process ends — including a power cut, which is
-        what makes it safe to conclude that anything left behind by an unlocked holder
-        is stale. Two launches racing each other cannot both succeed.
+        system releases it however the process ends (including a power cut), which
+        means anything left behind by an unlocked holder is stale. Two launches racing
+        each other cannot both succeed.
         """
 
-    # -- keyring -----------------------------------------------------------------
+    # Keyring
 
     def configure_keyring(self, backend: object) -> None:
         """Apply this platform's storage policy to the resolved keyring backend.
@@ -261,7 +261,7 @@ class PlatformServices(ABC):
         """
         return (f"{service}:{account}",)
 
-    # -- shared helpers ----------------------------------------------------------
+    # Shared helpers
 
     def managed_environment(self, extra: Mapping[str, str] | None = None) -> dict[str, str]:
         """Build the minimal environment a managed child process runs with."""

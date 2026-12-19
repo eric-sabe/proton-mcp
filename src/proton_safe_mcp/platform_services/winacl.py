@@ -6,7 +6,7 @@ itself needs, inheritance from the parent switched off, and no entry for any oth
 ordinary account.
 
 The parsing below is deliberately pure Python. It is the part that decides whether a
-file is safe to read, so it runs — and is tested — on every platform, not only on the
+file is safe to read, so it runs and is tested on every platform, not only on the
 machine where the answer would be hard to reproduce.
 """
 
@@ -26,7 +26,7 @@ _ALLOW_TYPES: Final = frozenset({"A", "OA", "XA", "ZA"})
 #: https://learn.microsoft.com/en-us/windows/win32/secauthz/null-dacls-and-empty-dacls
 DaclState = Literal["invalid", "absent", "null", "empty", "present"]
 
-#: How SDDL spells a NULL DACL — an object with no access control at all.
+#: How SDDL spells a NULL DACL (an object with no access control at all).
 NULL_DACL_KEYWORD: Final = "NO_ACCESS_CONTROL"
 
 #: Two-letter SDDL rights and the access mask each one stands for.
@@ -142,8 +142,8 @@ def split_sections(sddl: str) -> dict[str, str]:
     """Split a security descriptor into its O:, G:, D: and S: sections.
 
     A section starts at a letter immediately followed by a colon, outside any ACE.
-    Scanning rather than matching a pattern is what keeps an account SID — which also
-    starts with ``S`` — from being mistaken for the start of the audit section.
+    Scanning character by character keeps an account SID (which also starts with ``S``)
+    from being mistaken for the start of the audit section.
     """
     sections: dict[str, str] = {}
     depth = 0
@@ -248,7 +248,7 @@ class PrivacyReport:
     #: The DACL still takes entries from the parent, so a widened profile reaches it.
     inherits: bool
     #: The owner is this account or a system account. An owner can always rewrite the
-    #: DACL, so a foreign owner is never corrected in place — it is refused.
+    #: DACL, so a foreign owner is never corrected in place; it is refused.
     owner_ok: bool
     #: Empty when private; otherwise one clause naming what is wrong.
     reason: str = ""
@@ -259,9 +259,9 @@ def assess_privacy(sddl: str, *, user_sid: str) -> PrivacyReport:
     """Decide whether a path is private to ``user_sid``, and say why when it is not.
 
     This is the single decision point. Callers must not reason about entries on their
-    own: the cases that matter here are the ones an entry list cannot express — a
+    own: the cases that matter here are the ones an entry list cannot express (a
     descriptor that could not be read, one with no DACL of its own, and one explicitly
-    saying there is no access control at all.
+    saying there is no access control at all).
     """
     descriptor = parse_security_descriptor(sddl)
     allowed = allowed_sids_for(user_sid)
@@ -302,8 +302,8 @@ def inherits_from_parent(sddl: str) -> bool:
 def private_sddl(user_sid: str, *, directory: bool) -> str:
     """Build the protected DACL a private path carries.
 
-    ``P`` blocks inherited entries, so a permissive parent — a shared drive, a profile
-    someone widened — cannot grant access to this product's files. Directories carry
+    ``P`` blocks inherited entries, so a permissive parent (a shared drive or a profile
+    someone widened) cannot grant access to this product's files. Directories carry
     ``OICI`` so files created inside them start out private too.
     """
     if not user_sid.startswith("S-1-"):

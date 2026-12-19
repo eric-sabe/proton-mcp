@@ -4,7 +4,7 @@ from __future__ import annotations
 
 
 class ProtonMCPError(RuntimeError):
-    """Base error for expected, user-actionable failures.
+    """Base error for expected, user-facing failures.
 
     ``code`` carries a stable identifier for the desktop assistant and ``doctor --json``.
     Translated text is derived from the code, never by matching on the message.

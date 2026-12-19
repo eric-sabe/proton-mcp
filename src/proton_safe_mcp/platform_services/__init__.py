@@ -1,9 +1,9 @@
 """Resolve the platform services this process runs on.
 
 One instance is shared for the life of the process. Tests replace it through
-``use_services`` rather than by patching the modules that depend on it, so a Windows
-behaviour can be exercised from a Linux checkout wherever the logic — not the system
-call — is what is under test.
+``use_services`` instead of patching the modules that depend on it, so a Windows
+behaviour can be exercised from a Linux checkout wherever the logic (and not the system
+call) is under test.
 """
 
 from __future__ import annotations
