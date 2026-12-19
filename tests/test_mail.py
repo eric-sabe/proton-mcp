@@ -53,9 +53,19 @@ class InMemoryIMAP:
         self.select_calls: list[tuple[str, bool]] = []
         self.fetch_calls: list[tuple[str, str]] = []
         self.search_calls: list[tuple[str, ...]] = []
+        self.move_calls: list[tuple[str, str, str]] = []
+        self.copy_calls: list[tuple[str, str, str]] = []
+        self.store_calls: list[tuple[str, str, str]] = []
+        self.next_uid = 100
+        self.fail_move = False
+        self.fail_copy = False
+        self.fail_store = False
+        self.keep_on_move = False
 
     def list(self) -> tuple[str, list[bytes]]:
-        entries = [f'(\\HasNoChildren) "/" "{name}"'.encode() for name in self.mailboxes]
+        entries = [
+            f'(\\HasNoChildren) "/" "{_safe_folder(name)}"'.encode() for name in self.mailboxes
+        ]
         return "OK", entries
 
     def select(self, folder: str, *, readonly: bool = False) -> tuple[str, list[bytes]]:
@@ -106,6 +116,55 @@ class InMemoryIMAP:
                 f"{uid_str} (UID {uid_str} FLAGS ({flags_str}) BODY[] {{{len(sliced)}}}"
             ).encode()
             return "OK", [(meta, sliced), b")"]
+        if command == "MOVE":
+            assert self.current_readonly is False
+            uid_str, raw_target = args
+            target = (
+                raw_target[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+                if raw_target.startswith('"') and raw_target.endswith('"')
+                else raw_target
+            )
+            self.move_calls.append((self.current_folder, uid_str, target))
+            if self.fail_move or uid_str not in folder_store or target not in self.mailboxes:
+                return "NO", [b"MOVE failed"]
+            entry = folder_store[uid_str] if self.keep_on_move else folder_store.pop(uid_str)
+            new_uid = str(self.next_uid)
+            self.next_uid += 1
+            self.mailboxes[target][new_uid] = entry
+            return "OK", [b"MOVE completed"]
+        if command == "COPY":
+            uid_str, raw_target = args
+            target = (
+                raw_target[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+                if raw_target.startswith('"') and raw_target.endswith('"')
+                else raw_target
+            )
+            self.copy_calls.append((self.current_folder, uid_str, target))
+            if self.fail_copy or uid_str not in folder_store or target not in self.mailboxes:
+                return "NO", [b"COPY failed"]
+            new_uid = str(self.next_uid)
+            self.next_uid += 1
+            self.mailboxes[target][new_uid] = folder_store[uid_str]
+            return "OK", [b"COPY completed"]
+        if command == "STORE":
+            assert self.current_readonly is False
+            uid_str, op, flag_spec = args
+            self.store_calls.append((uid_str, op, flag_spec))
+            if self.fail_store or uid_str not in folder_store:
+                return "NO", [b"STORE failed"]
+            raw, current_flags = folder_store[uid_str]
+            parsed_flags = flag_spec.strip("()").split()
+            flag_list = list(current_flags)
+            if op == "+FLAGS":
+                for fl in parsed_flags:
+                    if fl not in flag_list:
+                        flag_list.append(fl)
+            elif op == "-FLAGS":
+                flag_list = [fl for fl in flag_list if fl not in parsed_flags]
+            else:
+                raise AssertionError(f"Unexpected STORE mode: {op}")
+            folder_store[uid_str] = (raw, tuple(flag_list))
+            return "OK", [f"{uid_str} (FLAGS ({' '.join(flag_list)}))".encode()]
         raise AssertionError(f"Unexpected UID command: {command}")
 
     @staticmethod
@@ -1123,3 +1182,249 @@ def test_crafted_identifier_header_never_raises_on_read(settings, raw_header):
     client = _client_with(settings, fake)
     assert client.search_messages(limit=1)["messages"][0]["message_id"] == ""
     assert client.get_message("7")["message_id"] == ""
+
+
+def test_delete_draft_moves_only_verified_draft_to_trash_and_never_touches_inbox(settings):
+    draft_msg = EmailMessage()
+    draft_msg["From"] = settings.default_sender
+    draft_msg["To"] = "bob@example.com"
+    draft_msg["Subject"] = "Draft to delete"
+    draft_msg["Message-ID"] = "<draft-1@example.com>"
+    draft_msg.set_content("Unsent notes")
+
+    inbox_msg = EmailMessage()
+    inbox_msg["From"] = "alice@example.com"
+    inbox_msg["To"] = settings.default_sender
+    inbox_msg["Subject"] = "Received email"
+    inbox_msg["Message-ID"] = "<inbox-1@example.com>"
+    inbox_msg.set_content("Keep me")
+
+    fake = InMemoryIMAP(
+        {
+            "INBOX": {"1": (inbox_msg.as_bytes(), ())},
+            "Drafts": {"5": (draft_msg.as_bytes(), ("\\Draft",))},
+            "Trash": {},
+        }
+    )
+    client = _client_with(settings, fake)
+
+    # Non-draft mail in INBOX cannot be deleted via delete_draft.
+    with pytest.raises(BridgeError, match="Draft not found in Proton Drafts"):
+        client.delete_draft("<inbox-1@example.com>")
+    assert "1" in fake.mailboxes["INBOX"]
+    assert fake.mailboxes["Trash"] == {}
+
+    result = client.delete_draft("<draft-1@example.com>")
+    assert result == {
+        "deleted": True,
+        "moved_to": "Trash",
+        "message_id": "<draft-1@example.com>",
+    }
+    assert fake.mailboxes["Drafts"] == {}
+    assert len(fake.mailboxes["Trash"]) == 1
+
+
+def test_delete_draft_refuses_missing_move_capability_ambiguous_or_stuck_draft(settings):
+    draft_msg = EmailMessage()
+    draft_msg["Message-ID"] = "<draft-2@example.com>"
+    draft_msg.set_content("Draft")
+
+    no_move = InMemoryIMAP(
+        {"Drafts": {"1": (draft_msg.as_bytes(), ())}, "Trash": {}},
+        capabilities=(b"IMAP4rev1",),
+    )
+    with pytest.raises(BridgeError, match="targeted MOVE"):
+        _client_with(settings, no_move).delete_draft("<draft-2@example.com>")
+
+    ambiguous = InMemoryIMAP(
+        {
+            "Drafts": {
+                "1": (draft_msg.as_bytes(), ()),
+                "2": (draft_msg.as_bytes(), ()),
+            },
+            "Trash": {},
+        }
+    )
+    with pytest.raises(BridgeError, match="Ambiguous"):
+        _client_with(settings, ambiguous).delete_draft("<draft-2@example.com>")
+
+    stuck = InMemoryIMAP({"Drafts": {"1": (draft_msg.as_bytes(), ())}, "Trash": {}})
+    stuck.keep_on_move = True
+    with pytest.raises(BridgeError, match="remained in Proton Drafts"):
+        _client_with(settings, stuck).delete_draft("<draft-2@example.com>")
+
+    with pytest.raises(BridgeError, match="Invalid Message-ID"):
+        _client_with(settings, stuck).delete_draft("not-bracketed")
+
+
+def test_move_message_verifies_move_capability_and_target_folder_without_copy_fallback(settings):
+    msg = EmailMessage()
+    msg["Subject"] = "Receipt"
+    msg.set_content("Body")
+
+    fake = InMemoryIMAP(
+        {
+            "INBOX": {"12": (msg.as_bytes(), ())},
+            'Folders/Client "A"': {},
+        }
+    )
+    client = _client_with(settings, fake)
+
+    with pytest.raises(BridgeError, match="must differ"):
+        client.move_message("12", "INBOX", "INBOX")
+
+    with pytest.raises(BridgeError, match="does not exist"):
+        client.move_message("12", "INBOX", "MissingFolder")
+
+    no_move = InMemoryIMAP(
+        {"INBOX": {"12": (msg.as_bytes(), ())}, "Archive": {}},
+        capabilities=(b"IMAP4rev1",),
+    )
+    with pytest.raises(BridgeError, match="support MOVE"):
+        _client_with(settings, no_move).move_message("12", "INBOX", "Archive")
+    assert "12" in no_move.mailboxes["INBOX"]
+
+    res = client.move_message("12", "INBOX", 'Folders/Client "A"')
+    assert res == {
+        "moved": True,
+        "uid": "12",
+        "source_folder": "INBOX",
+        "target_folder": 'Folders/Client "A"',
+    }
+    assert fake.mailboxes["INBOX"] == {}
+    assert len(fake.mailboxes['Folders/Client "A"']) == 1
+
+
+def test_set_flags_updates_only_seen_and_flagged(settings):
+    msg = EmailMessage()
+    msg.set_content("Body")
+    fake = InMemoryIMAP({"INBOX": {"8": (msg.as_bytes(), ())}})
+    client = _client_with(settings, fake)
+
+    with pytest.raises(BridgeError, match="Supply at least one"):
+        client.set_flags("8")
+
+    with pytest.raises(BridgeError, match="boolean"):
+        client.set_flags("8", read="\\Deleted")  # type: ignore[arg-type]
+
+    res1 = client.set_flags("8", read=True, starred=True)
+    assert res1 == {
+        "updated": True,
+        "uid": "8",
+        "folder": "INBOX",
+        "read": True,
+        "starred": True,
+    }
+    assert fake.store_calls[-1] == ("8", "+FLAGS", "(\\Seen \\Flagged)")
+    assert fake.mailboxes["INBOX"]["8"][1] == ("\\Seen", "\\Flagged")
+
+    res2 = client.set_flags("8", read=False, starred=False)
+    assert res2["read"] is False and res2["starred"] is False
+    assert fake.store_calls[-1] == ("8", "-FLAGS", "(\\Seen \\Flagged)")
+    assert fake.mailboxes["INBOX"]["8"][1] == ()
+
+
+def test_apply_label_normalizes_prefix_verifies_label_mailbox_and_uses_readonly_copy(settings):
+    msg = EmailMessage()
+    msg.set_content("Body")
+    fake = InMemoryIMAP(
+        {
+            "INBOX": {"3": (msg.as_bytes(), ())},
+            "Archive": {},
+            "Labels/Receipts": {},
+        }
+    )
+    client = _client_with(settings, fake)
+
+    # Non-label folder "Archive" cannot be targeted through apply_label.
+    with pytest.raises(BridgeError, match="Label mailbox 'Labels/Archive' does not exist"):
+        client.apply_label("3", "Archive")
+
+    for bad_label in ("", "   ", "Labels/", "Labels/   ", "Tax\r\nLOGOUT"):
+        with pytest.raises(BridgeError, match="Invalid label name"):
+            client.apply_label("3", bad_label)
+
+    res1 = client.apply_label("3", "Receipts", folder="INBOX")
+    assert res1 == {
+        "labeled": True,
+        "uid": "3",
+        "folder": "INBOX",
+        "label_mailbox": "Labels/Receipts",
+    }
+    assert fake.select_calls[-1] == ("INBOX", True)
+    assert fake.copy_calls[-1] == ("INBOX", "3", "Labels/Receipts")
+    assert "3" in fake.mailboxes["INBOX"]
+    assert len(fake.mailboxes["Labels/Receipts"]) == 1
+
+    res2 = client.apply_label("3", "Labels/Receipts", folder="INBOX")
+    assert res2["label_mailbox"] == "Labels/Receipts"
+    assert len(fake.mailboxes["Labels/Receipts"]) == 2
+
+
+def test_write_operations_report_imap_command_failures_cleanly(settings):
+    draft_msg = EmailMessage()
+    draft_msg["Message-ID"] = "<draft-err@example.com>"
+    draft_msg.set_content("Draft")
+
+    msg = EmailMessage()
+    msg.set_content("Body")
+
+    fake = InMemoryIMAP(
+        {
+            "INBOX": {"1": (msg.as_bytes(), ())},
+            "Drafts": {"2": (draft_msg.as_bytes(), ())},
+            "Trash": {},
+            "Archive": {},
+            "Labels/Work": {},
+        }
+    )
+    client = _client_with(settings, fake)
+
+    fake.fail_move = True
+    with pytest.raises(BridgeError, match="Unable to move draft to Trash"):
+        client.delete_draft("<draft-err@example.com>")
+    with pytest.raises(BridgeError, match="Unable to move message"):
+        client.move_message("1", "INBOX", "Archive")
+    fake.fail_move = False
+
+    fake.fail_store = True
+    with pytest.raises(BridgeError, match="Unable to update message flags"):
+        client.set_flags("1", read=True)
+    with pytest.raises(BridgeError, match="Unable to update message flags"):
+        client.set_flags("1", starred=False)
+    fake.fail_store = False
+
+    fake.fail_copy = True
+    with pytest.raises(BridgeError, match="Unable to apply label"):
+        client.apply_label("1", "Work")
+
+
+def test_get_thread_handles_missing_dates_and_drops_messages_past_total_char_budget(settings):
+    m1 = EmailMessage()
+    m1["Message-ID"] = "<t1@example.com>"
+    m1["Date"] = "Mon, 02 Mar 2026 09:00:00"
+    m1.set_content("A" * 1_000)
+
+    m2 = EmailMessage()
+    m2["Message-ID"] = "<t2@example.com>"
+    m2["References"] = "<t1@example.com>"
+    m2["Date"] = "not-a-valid-date"
+    m2.set_content("B" * 1_000)
+
+    fake = InMemoryIMAP(
+        {
+            "INBOX": {
+                "1": (m1.as_bytes(), ()),
+                "2": (m2.as_bytes(), ()),
+            }
+        }
+    )
+    thread = _client_with(settings, fake).get_thread(
+        "1",
+        max_chars_per_message=1_000,
+        max_total_chars=1_000,
+    )
+    assert thread["total_messages"] == 2
+    assert thread["returned_count"] == 1
+    assert thread["truncated"] is True
+    assert thread["truncation_marker"] == "[TRUNCATED: showing 1 of 2 messages in thread]"

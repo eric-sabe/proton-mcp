@@ -743,6 +743,145 @@ class ProtonBridgeClient:
 
     append_draft = create_draft
 
+    def delete_draft(self, draft_message_id: str) -> dict[str, Any]:
+        draft_message_id = validate_message_id(draft_message_id, error=BridgeError)
+        with self.connection() as client:
+            if "MOVE" not in {_capability_name(item) for item in client.capabilities}:
+                raise BridgeError("Bridge must support targeted MOVE to delete drafts")
+            status, _ = client.select("Drafts", readonly=False)
+            if status != "OK":
+                raise BridgeError("Cannot open Proton Drafts")
+            uid = self._find_draft_uid(client, draft_message_id)
+            if uid is None:
+                raise BridgeError("Draft not found in Proton Drafts")
+            status, _ = client.uid("MOVE", uid, "Trash")
+            if status != "OK":
+                raise BridgeError("Unable to move draft to Trash")
+            if self._find_draft_uid(client, draft_message_id) is not None:
+                raise BridgeError("Draft remained in Proton Drafts after move")
+        return {
+            "deleted": True,
+            "moved_to": "Trash",
+            "message_id": draft_message_id,
+        }
+
+    def move_message(self, uid: str, source_folder: str, target_folder: str) -> dict[str, Any]:
+        _require_uid(uid)
+        _safe_folder(source_folder)
+        safe_target = _safe_folder(target_folder)
+        if source_folder == target_folder:
+            raise BridgeError("source_folder and target_folder must differ")
+        with self.connection() as client:
+            if "MOVE" not in {_capability_name(item) for item in client.capabilities}:
+                raise BridgeError("Bridge must support MOVE to move messages")
+            folders = self._list_folders_in_session(client)
+            if target_folder not in folders:
+                raise BridgeError(f"Target mailbox {target_folder!r} does not exist")
+            self._select(client, source_folder, readonly=False)
+            status, _ = client.uid("MOVE", uid, f'"{safe_target}"')
+            if status != "OK":
+                raise BridgeError("Unable to move message")
+        return {
+            "moved": True,
+            "uid": uid,
+            "source_folder": source_folder,
+            "target_folder": target_folder,
+        }
+
+    def set_flags(
+        self,
+        uid: str,
+        folder: str = "INBOX",
+        *,
+        read: bool | None = None,
+        starred: bool | None = None,
+    ) -> dict[str, Any]:
+        _require_uid(uid)
+        _safe_folder(folder)
+        if read is None and starred is None:
+            raise BridgeError("Supply at least one of read or starred")
+        if read is not None and not isinstance(read, bool):
+            raise BridgeError("read must be a boolean")
+        if starred is not None and not isinstance(starred, bool):
+            raise BridgeError("starred must be a boolean")
+
+        add_flags: list[str] = []
+        remove_flags: list[str] = []
+        if read is True:
+            add_flags.append("\\Seen")
+        elif read is False:
+            remove_flags.append("\\Seen")
+        if starred is True:
+            add_flags.append("\\Flagged")
+        elif starred is False:
+            remove_flags.append("\\Flagged")
+
+        with self.connection() as client:
+            self._select(client, folder, readonly=False)
+            if add_flags:
+                status, _ = client.uid("STORE", uid, "+FLAGS", f"({' '.join(add_flags)})")
+                if status != "OK":
+                    raise BridgeError("Unable to update message flags")
+            if remove_flags:
+                status, _ = client.uid("STORE", uid, "-FLAGS", f"({' '.join(remove_flags)})")
+                if status != "OK":
+                    raise BridgeError("Unable to update message flags")
+        return {
+            "updated": True,
+            "uid": uid,
+            "folder": folder,
+            "read": read,
+            "starred": starred,
+        }
+
+    def apply_label(self, uid: str, label: str, folder: str = "INBOX") -> dict[str, Any]:
+        _require_uid(uid)
+        _safe_folder(folder)
+        if not label or not label.strip() or "\r" in label or "\n" in label:
+            raise BridgeError("Invalid label name")
+        target_label = label if label.startswith("Labels/") else f"Labels/{label}"
+        if not target_label.removeprefix("Labels/").strip():
+            raise BridgeError("Invalid label name")
+        safe_label = _safe_folder(target_label)
+
+        with self.connection() as client:
+            folders = self._list_folders_in_session(client)
+            if target_label not in folders:
+                raise BridgeError(f"Label mailbox {target_label!r} does not exist")
+            self._select(client, folder, readonly=True)
+            status, _ = client.uid("COPY", uid, f'"{safe_label}"')
+            if status != "OK":
+                raise BridgeError("Unable to apply label")
+        return {
+            "labeled": True,
+            "uid": uid,
+            "folder": folder,
+            "label_mailbox": target_label,
+        }
+
+    @classmethod
+    def _find_draft_uid(cls, client: imaplib.IMAP4, message_id: str) -> str | None:
+        status, data = client.uid("SEARCH", "HEADER", "Message-ID", _safe_search_text(message_id))
+        if status != "OK" or not data or not isinstance(data[0], bytes):
+            raise BridgeError("Cannot locate the draft in Proton Drafts")
+        uids = data[0].split()
+        if not uids:
+            return None
+        if len(uids) != 1 or not re.fullmatch(rb"[1-9][0-9]{0,9}", uids[0]):
+            raise BridgeError("Ambiguous draft identifier in Proton Drafts")
+        uid = uids[0].decode("ascii")
+        status, fetch_data = client.uid("FETCH", uid, "(BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])")
+        raw = cls._extract_fetch_bytes(fetch_data)
+        if status != "OK" or raw is None:
+            raise BridgeError("Cannot verify the draft identity")
+        header = BytesParser(policy=policy.default).parsebytes(raw)
+        if (
+            len(header.get_all("Message-ID", [])) != 1
+            or _header_text(header, "Message-ID") != message_id
+        ):
+            raise BridgeError("The draft identifier no longer matches")
+        return uid
+
     def _format_message_record(
         self,
         *,
