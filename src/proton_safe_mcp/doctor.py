@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import platform
 import sys
 from dataclasses import dataclass
@@ -17,6 +16,7 @@ from .errors import ProtonMCPError
 from .mail import ProtonBridgeClient
 from .platform_services import services
 from .secrets import approved_backend_available, get_bridge_password, keyring_status
+from .tls_pin import load_pinned_certificate
 
 Status = Literal["PASS", "WARN", "FAIL", "SKIP"]
 
@@ -27,8 +27,8 @@ REPORT_SCHEMA_VERSION: Final = 1
 class CheckResult:
     """One diagnostic result that is safe to print or paste into an issue.
 
-    ``id`` and ``code`` are stable machine values: the desktop assistant translates from
-    the code and never parses ``detail``.
+    ``id`` and ``code`` are stable machine values; callers match on ``code`` rather than
+    parsing ``detail``.
     """
 
     id: str
@@ -62,14 +62,10 @@ def _package_check() -> CheckResult:
 
 
 def _platform_check() -> CheckResult:
-    """Report whether this is one of the platforms the product is built for.
-
-    Whether the exact version is in scope is a separate, finer question the setup
-    assistant asks; this one only says that a platform implementation exists at all.
-    """
+    """Report whether the host operating system is supported."""
     operating_system = platform.system() or "unknown"
-    supported = operating_system in {"Linux", "Windows"}
-    detail = "supported" if supported else "Linux or Windows required"
+    supported = operating_system in {"Darwin", "Linux", "Windows"}
+    detail = "supported" if supported else "macOS, Linux, or Windows required"
     return CheckResult(
         "platform",
         "Platform",
@@ -123,7 +119,7 @@ def _sender_addresses_check(settings: Settings) -> CheckResult:
         )
     else:
         detail = (
-            "primary address only; add aliases in the setup assistant"
+            "primary address only; add aliases in the configuration file"
             if managed
             else "primary address only; set PROTON_BRIDGE_ALIASES to draft as an alias"
         )
@@ -140,7 +136,7 @@ _STATE_DIRECTORY_RESULTS: Final[dict[str, tuple[Status, str]]] = {
 
 
 def _state_directory_check(settings: Settings) -> CheckResult:
-    """Confirm the state directory is private, by whatever this platform means by it."""
+    """Confirm the state directory is private to the current user account."""
     state, detail = services().directory_privacy(settings.state_dir)
     status, code = _STATE_DIRECTORY_RESULTS[state]
     if state == "missing":
@@ -150,13 +146,57 @@ def _state_directory_check(settings: Settings) -> CheckResult:
     return CheckResult("state_directory", "State directory", status, detail, code)
 
 
+def _tls_certificate_check(settings: Settings | None) -> CheckResult:
+    """Verify the pinned Bridge TLS certificate exists, is private, and parses cleanly."""
+    if settings is None:
+        return CheckResult(
+            "tls_certificate",
+            "TLS certificate",
+            "SKIP",
+            "configuration must pass first",
+            "CHECK_SKIPPED",
+        )
+    try:
+        pinned = load_pinned_certificate(settings.pinned_cert_path)
+    except ProtonMCPError as exc:
+        return CheckResult(
+            "tls_certificate",
+            "TLS certificate",
+            "FAIL",
+            str(exc),
+            exc.code or "CERT_INVALID",
+        )
+    except OSError as exc:
+        return CheckResult(
+            "tls_certificate",
+            "TLS certificate",
+            "FAIL",
+            f"could not read pinned Bridge TLS certificate ({type(exc).__name__})",
+            "CERT_INVALID",
+        )
+    return CheckResult(
+        "tls_certificate",
+        "TLS certificate",
+        "PASS",
+        f"pinned SHA-256 {pinned.fingerprint}",
+        "CERT_PINNED",
+    )
+
+
+def _keyring_store_name() -> str:
+    operating_system = platform.system()
+    if services().name == "windows" or operating_system == "Windows":
+        return "Credential Manager"
+    if operating_system == "Darwin":
+        return "macOS Keychain"
+    return "Secret Service"
+
+
 def _keyring_detail(state: str) -> str:
-    store = "Credential Manager" if services().name == "windows" else "Secret Service"
+    store = _keyring_store_name()
     if state == "available":
         return f"{store} is available for this session"
     if not approved_backend_available():
-        # A build that forgot the dynamic backend modules must not look like a user's
-        # locked session: this sentence is what the packaging check looks for.
         return f"the {store} backend is missing from this installation"
     if state == "locked":
         return "the credential store is locked"
@@ -164,7 +204,7 @@ def _keyring_detail(state: str) -> str:
 
 
 def _keyring_check() -> CheckResult:
-    """Classify the session keyring. Managed setups have no other place for the secret."""
+    """Classify the session keyring, which is mandatory in every configuration mode."""
     status = keyring_status()
     passing = status.usable_for_managed_setup
     return CheckResult(
@@ -181,9 +221,8 @@ def _credential_check(settings: Settings | None) -> CheckResult:
         return CheckResult(
             "credential", "Credential", "SKIP", "configuration must pass first", "CHECK_SKIPPED"
         )
-    managed = settings.config_source == "file"
     try:
-        get_bridge_password(settings.bridge_user, allow_environment=not managed)
+        get_bridge_password(settings.bridge_user)
     except keyring.errors.KeyringError as exc:
         return CheckResult(
             "credential",
@@ -196,26 +235,12 @@ def _credential_check(settings: Settings | None) -> CheckResult:
         return CheckResult(
             "credential", "Credential", "FAIL", str(exc), exc.code or "CREDENTIAL_MISSING"
         )
-    if not os.environ.get("PROTON_BRIDGE_PASSWORD"):
-        return CheckResult(
-            "credential", "Credential", "PASS", "available from the OS keyring", "CREDENTIAL_STORED"
-        )
-    if managed:
-        return CheckResult(
-            "credential",
-            "Credential",
-            "PASS",
-            "available from the OS keyring; PROTON_BRIDGE_PASSWORD is set but ignored "
-            "by a managed configuration",
-            "CREDENTIAL_STORED",
-        )
     return CheckResult(
         "credential",
         "Credential",
-        "WARN",
-        "PROTON_BRIDGE_PASSWORD is set; unset it to use the OS keyring "
-        "(run `proton-safe-mcp setup`)",
-        "CREDENTIAL_FROM_ENVIRONMENT",
+        "PASS",
+        "available from the OS keyring",
+        "CREDENTIAL_STORED",
     )
 
 
@@ -241,8 +266,7 @@ def run_checks(*, config_path: Path | None = None) -> list[CheckResult]:
 
     results = [_python_check(), _package_check(), _platform_check()]
     if results[-1].status == "FAIL":
-        # Nothing below is meaningful on an unsupported platform, and it must not
-        # touch credentials there.
+        # Stop before touching credentials or sockets on an unsupported platform.
         return results
 
     settings, configuration = _configuration_check(config_path)
@@ -251,21 +275,27 @@ def run_checks(*, config_path: Path | None = None) -> list[CheckResult]:
         results.append(_sender_addresses_check(settings))
         results.append(_state_directory_check(settings))
 
-    if config_path is not None:
-        # A managed setup keeps the credential in the keyring and nowhere else, so the
-        # backend itself is part of the diagnosis. The historic mode keeps its own
-        # fallbacks and its report unchanged.
-        results.append(_keyring_check())
+    tls_certificate = _tls_certificate_check(settings)
+    results.append(tls_certificate)
+
+    keyring_result = _keyring_check()
+    results.append(keyring_result)
 
     credential = _credential_check(settings)
     results.append(credential)
-    if settings is None or credential.status == "FAIL":
+
+    if (
+        settings is None
+        or tls_certificate.status == "FAIL"
+        or keyring_result.status == "FAIL"
+        or credential.status == "FAIL"
+    ):
         results.append(
             CheckResult(
                 "bridge",
                 "Bridge",
                 "SKIP",
-                "configuration and credential must pass first",
+                "configuration, TLS certificate, and credential must pass first",
                 "CHECK_SKIPPED",
             )
         )
@@ -278,8 +308,7 @@ def json_report(results: list[CheckResult]) -> dict[str, Any]:
     """Build a machine-readable report that carries no private value.
 
     Only stable identifiers and codes are emitted: no address, folder name, mailbox
-    statistic, filesystem path, configuration value or raw subprocess output. Versions sit
-    in their own section because they are the part a bug report legitimately needs.
+    statistic, filesystem path, configuration value or raw subprocess output.
     """
     failed = any(result.status == "FAIL" for result in results)
     warned = any(result.status == "WARN" for result in results)

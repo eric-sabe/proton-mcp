@@ -2,17 +2,44 @@
 
 from __future__ import annotations
 
+import datetime
 import importlib
 import json
 import sys
 import types
 
 import pytest
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.x509.oid import NameOID
 
 from proton_safe_mcp import cli
 from proton_safe_mcp.config import Settings
 from proton_safe_mcp.errors import ConfigurationError
+from proton_safe_mcp.platform_services import services
 from proton_safe_mcp.secrets import get_bridge_password
+
+
+def _sample_cert_pem() -> bytes:
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "127.0.0.1")])
+    now = datetime.datetime.now(datetime.UTC)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(subject)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(minutes=5))
+        .not_valid_after(now + datetime.timedelta(days=1))
+        .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+        .sign(key, hashes.SHA256())
+    )
+    return cert.public_bytes(serialization.Encoding.PEM)
+
+
+_VALID_CERT_PEM = _sample_cert_pem()
 
 
 @pytest.fixture(autouse=True)
@@ -25,11 +52,11 @@ def _no_pinned_settings():
     config.set_startup_settings(None)
 
 
-# -- A01: the historic mode is untouched ----------------------------------------
+# A01: environment mode never reads the managed file
 
 
 @pytest.mark.posix_only
-def test_a01_historic_mode_never_reads_the_managed_file(
+def test_a01_environment_mode_never_reads_the_managed_file(
     monkeypatch, tmp_path, write_managed_config, managed_config_path
 ):
     write_managed_config(managed_config_path, user="managed@example.com", port=1199)
@@ -42,12 +69,16 @@ def test_a01_historic_mode_never_reads_the_managed_file(
     assert settings.bridge_user == "historic@example.com"
     assert settings.imap_port == 1143
     assert settings.config_source == "environment"
-    assert settings.allow_environment_secret is True
+    assert settings.allow_environment_secret is False
 
 
-def test_a01_historic_doctor_output_is_unchanged(settings, monkeypatch, capsys):
+def test_a01_environment_doctor_includes_mandatory_keyring_and_tls_checks(
+    settings, fake_keyring, monkeypatch, capsys
+):
+    del fake_keyring
     from proton_safe_mcp import doctor
 
+    services().write_private_file(settings.pinned_cert_path, _VALID_CERT_PEM)
     monkeypatch.setenv("PROTON_BRIDGE_USER", settings.bridge_user)
     monkeypatch.setenv("PROTON_MCP_STATE_DIR", str(settings.state_dir))
     monkeypatch.setattr(doctor.platform, "system", lambda: "Linux")
@@ -57,17 +88,17 @@ def test_a01_historic_doctor_output_is_unchanged(settings, monkeypatch, capsys):
     assert cli.main(["doctor"]) == 0
     output = capsys.readouterr().out
 
-    # The keyring backend line belongs to the managed report only.
-    assert "Keyring" not in output
+    assert "[PASS] Keyring" in output
+    assert "[PASS] TLS certificate" in output
     assert "from environment variables" in output
     assert "All checks passed" in output
 
 
-# -- A02: an explicit file wins over a contradictory environment ------------------
+# A02: an explicit file wins over contradictory non-forbidden environment variables
 
 
 @pytest.mark.posix_only
-def test_a02_managed_mode_ignores_every_contradictory_proton_variable(
+def test_a02_managed_mode_ignores_contradictory_account_and_limit_variables(
     monkeypatch, tmp_path, write_managed_config, managed_config_path
 ):
     write_managed_config(
@@ -94,50 +125,55 @@ def test_a02_managed_mode_ignores_every_contradictory_proton_variable(
     assert settings.state_dir == (tmp_path / "state" / "proton-safe-mcp").resolve()
 
 
-def test_a02_the_bridge_host_stays_loopback_in_managed_mode(
+def test_a02_host_override_variable_is_forbidden_in_managed_mode(
     monkeypatch, write_managed_config, managed_config_path
 ):
     monkeypatch.setenv("PROTON_BRIDGE_HOST", "evil.example.com")
     write_managed_config(managed_config_path)
 
-    assert Settings.from_config_file(managed_config_path).bridge_host == "127.0.0.1"
+    with pytest.raises(ConfigurationError) as caught:
+        Settings.from_config_file(managed_config_path)
+    assert caught.value.code == "HOST_OVERRIDE_FORBIDDEN"
 
 
-# -- A03: no environment credential fallback in managed mode ---------------------
+# A03: environment credentials are forbidden in every mode
 
 
-def test_a03_managed_mode_refuses_an_environment_only_credential(
+def test_a03_managed_mode_rejects_environment_password_export(
     monkeypatch, fake_keyring, write_managed_config, managed_config_path
 ):
+    write_managed_config(managed_config_path)
     monkeypatch.setenv("PROTON_BRIDGE_PASSWORD", "from-the-environment")
-    settings = Settings.from_config_file(
-        managed_config_path := write_managed_config(managed_config_path), create_directories=False
-    )
 
-    assert settings.allow_environment_secret is False
     with pytest.raises(ConfigurationError) as caught:
-        get_bridge_password(settings.bridge_user, allow_environment=False)
-    assert caught.value.code == "CREDENTIAL_MISSING"
+        Settings.from_config_file(managed_config_path, create_directories=False)
+    assert caught.value.code == "ENV_SECRET_FORBIDDEN"
+    assert "from-the-environment" not in str(caught.value)
     assert fake_keyring.store == {}
 
 
-def test_a03_the_historic_mode_keeps_its_environment_fallback(monkeypatch, fake_keyring):
+def test_a03_get_bridge_password_rejects_environment_password_in_every_mode(
+    monkeypatch, fake_keyring
+):
+    del fake_keyring
     monkeypatch.setenv("PROTON_BRIDGE_PASSWORD", "from-the-environment")
 
-    assert get_bridge_password("person@example.com") == "from-the-environment"
+    with pytest.raises(ConfigurationError) as caught:
+        get_bridge_password("person@example.com", allow_environment=True)
+    assert caught.value.code == "ENV_SECRET_FORBIDDEN"
+    assert "from-the-environment" not in str(caught.value)
 
 
 def test_a03_managed_mode_reads_only_the_keyring(
-    monkeypatch, fake_keyring, write_managed_config, managed_config_path
+    fake_keyring, write_managed_config, managed_config_path
 ):
-    monkeypatch.setenv("PROTON_BRIDGE_PASSWORD", "from-the-environment")
     write_managed_config(managed_config_path, user="person@example.com")
     fake_keyring.set_password("proton-safe-mcp", "person@example.com", "from-the-keyring")
 
     assert get_bridge_password("person@example.com", allow_environment=False) == "from-the-keyring"
 
 
-# -- A09: a restart with no exports still works ----------------------------------
+# A09: a restart with no exports still works
 
 
 @pytest.mark.posix_only
@@ -185,6 +221,23 @@ def test_a09_the_tool_surface_builds_from_the_pinned_settings(
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     write_managed_config(managed_config_path, user="pinned@example.com")
 
+    try:
+        from fastmcp import FastMCP as _real_fastmcp  # noqa: F401
+    except ImportError:
+        import fastmcp
+
+        class _StubFastMCP:
+            def __init__(self, **_kwargs):
+                pass
+
+            def tool(self, **_kwargs):
+                return lambda fn: fn
+
+            def run(self):
+                return None
+
+        monkeypatch.setitem(fastmcp.__dict__, "FastMCP", _StubFastMCP)
+
     from proton_safe_mcp import config
 
     config.set_startup_settings(Settings.from_config_file(managed_config_path))
@@ -203,7 +256,7 @@ def test_a09_the_tool_surface_builds_from_the_pinned_settings(
         importlib.reload(server_module)
 
 
-# -- CLI surface -----------------------------------------------------------------
+# CLI surface
 
 
 def test_config_must_be_an_absolute_path(capsys):
@@ -218,7 +271,9 @@ def test_doctor_json_carries_codes_and_no_private_value(
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     write_managed_config(managed_config_path, user="person@example.com")
     fake_keyring.set_password("proton-safe-mcp", "person@example.com", "bridge-secret")
-    Settings.from_config_file(managed_config_path).ensure_directories()
+    managed_settings = Settings.from_config_file(managed_config_path)
+    managed_settings.ensure_directories()
+    services().write_private_file(managed_settings.pinned_cert_path, _VALID_CERT_PEM)
     from proton_safe_mcp import doctor
 
     monkeypatch.setattr(doctor.platform, "system", lambda: "Linux")
@@ -230,6 +285,7 @@ def test_doctor_json_carries_codes_and_no_private_value(
 
     assert report["schema_version"] == 1
     assert report["overall"] == "ok"
+    assert {"id": "tls_certificate", "status": "pass", "code": "CERT_PINNED"} in report["checks"]
     assert {"id": "keyring", "status": "pass", "code": "KEYRING_AVAILABLE"} in report["checks"]
     assert {"id": "bridge", "status": "pass", "code": "BRIDGE_AUTHENTICATED"} in report["checks"]
     assert "person@example.com" not in output
@@ -243,19 +299,19 @@ def test_doctor_json_carries_codes_and_no_private_value(
 
 def test_a17_the_engine_imports_and_runs_without_qt(monkeypatch):
     """A17: nothing outside the desktop package may import Qt at module level."""
-    import sys
-
     blocked = [name for name in sys.modules if name.startswith("PySide6")]
     for name in blocked:
         monkeypatch.delitem(sys.modules, name, raising=False)
     monkeypatch.setitem(sys.modules, "PySide6", None)
 
     for module in (
+        "proton_safe_mcp.audit",
         "proton_safe_mcp.cli",
         "proton_safe_mcp.config",
         "proton_safe_mcp.configuration_store",
         "proton_safe_mcp.doctor",
         "proton_safe_mcp.mail",
         "proton_safe_mcp.secrets",
+        "proton_safe_mcp.tls_pin",
     ):
         importlib.reload(importlib.import_module(module))

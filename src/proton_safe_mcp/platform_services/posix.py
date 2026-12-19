@@ -219,8 +219,28 @@ class PosixServices(PlatformServices):
             os.close(descriptor)
 
     def append_to_private_file(self, path: Path, data: bytes) -> None:
-        descriptor = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW)
         try:
+            descriptor = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except FileNotFoundError as exc:
+            raise PrivacyError("No file was found at that path.", code="CONFIG_MISSING") from exc
+        except OSError as exc:
+            raise PrivacyError(
+                f"The file cannot be opened ({type(exc).__name__}).",
+                code="CONFIG_PERMISSIONS",
+            ) from exc
+        try:
+            info = os.fstat(descriptor)
+            if not stat.S_ISREG(info.st_mode):
+                raise PrivacyError("The path is not a regular file.", code="CONFIG_INVALID")
+            if info.st_uid != os.getuid():
+                raise PrivacyError(
+                    "The file belongs to another account.", code="CONFIG_PERMISSIONS"
+                )
+            if stat.S_IMODE(info.st_mode) & 0o077:
+                raise PrivacyError(
+                    "The file is accessible to other accounts on this computer.",
+                    code="CONFIG_PERMISSIONS",
+                )
             _write_all(descriptor, data)
             os.fsync(descriptor)
         finally:
