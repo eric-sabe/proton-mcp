@@ -23,7 +23,7 @@ The server enforces hard technical boundaries around a local Proton Mail Bridge 
 
 | Control | Enforced boundary |
 | --- | --- |
-| Loopback-only network target | `BRIDGE_HOST` is fixed to `127.0.0.1`; `PROTON_BRIDGE_HOST` aborts startup; FastMCP update checks and telemetry are disabled |
+| Loopback-only network target | `BRIDGE_HOST` is fixed to `127.0.0.1`; `PROTON_BRIDGE_HOST` aborts startup; the official `mcp==2.3.0` SDK emits zero update checks or startup network traffic |
 | Pinned Bridge STARTTLS | `TLSv1.2+` with `ssl.CERT_REQUIRED` and SHA-256 DER verification against `0600` `bridge_cert.pem` prior to `LOGIN` |
 | OS Keychain-only secret storage | macOS Keychain, Windows Credential Manager, or Linux Secret Service required; `PROTON_BRIDGE_PASSWORD` and `PROTON_BRIDGE_PASS` abort startup |
 | Outbound and deletion safety | Zero `smtplib` or send tools; zero `EXPUNGE` or `\Deleted` paths; `BODY.PEEK` on all reads; `--read-only` omits all 6 write tools at registration |

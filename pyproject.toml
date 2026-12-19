@@ -33,9 +33,9 @@ classifiers = [
   "Typing :: Typed",
 ]
 dependencies = [
-  "fastmcp-slim[mcp]==4.2.9",
   "filelock>=4.6.1,<5",
   "keyring>=25.6,<26",
+  "mcp==2.3.0",
   "pydantic>=2.14,<3",
   "pypdf>=7.2.0,<8",
 ]
@@ -47,7 +47,6 @@ Issues = "https://github.com/eric-sabe/proton-mcp/issues"
 
 [project.optional-dependencies]
 dev = [
-  "fastmcp-slim[client]==4.2.9",
   "pytest>=9.0.3,<10",
   "pytest-cov>=6.2,<8",
   "ruff>=0.12,<0.18",
@@ -109,7 +108,3 @@ python_version = "3.11"
 strict = true
 warn_unreachable = true
 files = ["src/proton_safe_mcp"]
-
-[[tool.mypy.overrides]]
-module = "fastmcp.*"
-follow_untyped_imports = true

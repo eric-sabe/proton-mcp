@@ -1,6 +1,6 @@
 # Proton Safe MCP
 
-`proton-safe-mcp` is a hardened local [FastMCP](https://gofastmcp.com) server that connects MCP clients over STDIO to [Proton Mail Bridge](https://proton.me/mail/bridge) on `127.0.0.1`. This repository (`eric-sabe/proton-mcp`) forks [`fbossiere/proton-safe-mcp`](https://github.com/fbossiere/proton-safe-mcp) (`v2.4.2`) by Francois Bossiere under the MIT License, strips the desktop GUI and installer layers, adds macOS Keychain support and `0600` Bridge TLS certificate pinning, enforces prompt-injection sanitization with 128-bit nonce delimiters, and narrows the server to 12 audited IMAP tools.
+`proton-safe-mcp` is a hardened local [Model Context Protocol](https://modelcontextprotocol.io) server built on the official `mcp==2.3.0` Python SDK (`mcp.server.mcpserver.MCPServer`) that connects MCP clients over STDIO to [Proton Mail Bridge](https://proton.me/mail/bridge) on `127.0.0.1`. This repository (`eric-sabe/proton-mcp`) forks [`fbossiere/proton-safe-mcp`](https://github.com/fbossiere/proton-safe-mcp) (`v2.4.2`) by Francois Bossiere under the MIT License, strips the desktop GUI and installer layers, adds macOS Keychain support and `0600` Bridge TLS certificate pinning, enforces prompt-injection sanitization with 128-bit nonce delimiters, and narrows the server to 12 audited IMAP tools.
 
 The server contains no SMTP client and no send tool. Drafts saved through MCP stay in Proton Mail until you inspect the recipients and body and press Send yourself. Starting the server with `serve --read-only` omits every write tool at registration time so an unattended triage session can only read and search mail.
 
@@ -25,7 +25,7 @@ git checkout <pinned-commit-sha>
 uv sync --frozen --no-dev
 ```
 
-Never run ephemeral package runners such as `npx` or `uvx`, and never use floating `pip install` commands against a personal mailbox. Ephemeral or unpinned package runners pull mutable upstream releases and execute unreviewed code in a process that holds your Bridge credential and reads decrypted mail. `uv sync --frozen --no-dev` verifies every wheel against the SHA-256 digests committed in `uv.lock` and installs only the five direct runtime packages (`fastmcp-slim[mcp]==4.2.9`, `filelock`, `keyring`, `pydantic`, and `pypdf`) and their locked dependencies into `.venv`.
+Never run ephemeral package runners such as `npx` or `uvx`, and never use floating `pip install` commands against a personal mailbox. Ephemeral or unpinned package runners pull mutable upstream releases and execute unreviewed code in a process that holds your Bridge credential and reads decrypted mail. `uv sync --frozen --no-dev` verifies every wheel against the SHA-256 digests committed in `uv.lock` and installs only the five direct runtime packages (`mcp==2.3.0`, `filelock`, `keyring`, `pydantic`, and `pypdf`) and their 44-package locked runtime closure into `.venv`.
 
 ## Initial setup and health check
 
@@ -124,7 +124,7 @@ The server reads configuration either from environment variables (default) or ex
 
 ## MCP tool surface
 
-The server exposes 12 MCP tools across read and mailbox-write operations. When `--read-only` (or `PROTON_MCP_READ_ONLY=true`) is active, FastMCP registers only the first six tools below, so the six write tools are absent from `tools/list` and cannot be invoked.
+The server exposes 12 MCP tools across read and mailbox-write operations. When `--read-only` (or `PROTON_MCP_READ_ONLY=true`) is active, `MCPServer` registers only the first six tools below, so the six write tools are absent from `tools/list` and cannot be invoked.
 
 | Tool | Registered in `--read-only` | Behavior |
 | --- | --- | --- |
@@ -155,7 +155,7 @@ The server protects four assets: the local Bridge IMAP credential stored in the 
 
 Four distinct boundaries govern execution:
 
-1. Loopback Bridge transport (`127.0.0.1`): `BRIDGE_HOST` is an immutable `"127.0.0.1"` constant in code, and `PROTON_BRIDGE_HOST` is rejected at startup. Every IMAP session negotiates `STARTTLS` (`TLSv1.2` minimum, `ssl.CERT_REQUIRED`) and performs a constant-time SHA-256 comparison of the peer's binary DER certificate against `0600` `bridge_cert.pem` before `LOGIN` is sent. FastMCP update checks and telemetry are disabled alongside the startup banner so the server process makes zero non-loopback network connections.
+1. Loopback Bridge transport (`127.0.0.1`): `BRIDGE_HOST` is an immutable `"127.0.0.1"` constant in code, and `PROTON_BRIDGE_HOST` is rejected at startup. Every IMAP session negotiates `STARTTLS` (`TLSv1.2` minimum, `ssl.CERT_REQUIRED`) and performs a constant-time SHA-256 comparison of the peer's binary DER certificate against `0600` `bridge_cert.pem` before `LOGIN` is sent. The server runs on the official `mcp==2.3.0` Python SDK (`MCPServer`), which contains zero PyPI update checks, startup banners, or telemetry endpoints, so the server process makes zero non-loopback network connections.
 2. OS Keychain boundary: credentials live only in macOS Keychain, Windows Credential Manager, or Linux Secret Service. Environment password variables are refused at startup, interactive `setup` reads passwords via `getpass`, and IMAP authentication errors raise a fixed `BRIDGE_AUTH_FAILED` code without interpolating secrets or raw server banners.
 3. Private local state (`0700` / `0600`): `bridge_cert.pem` and `audit.jsonl` (plus any optional `config.toml`) are opened with `O_NOFOLLOW` on POSIX and with reparse-point refusal plus protected owner-only DACLs on Windows, rejecting symlinks and foreign UID ownership as well as group or world permissions.
 4. STDIO client and cloud model boundary: the server opens no listening socket and speaks MCP over STDIO to the parent client process. Any message text or attachment excerpt returned by a read tool leaves the Bridge boundary and is sent by your MCP client to its configured LLM provider.
@@ -169,7 +169,7 @@ Every email subject, sender header, folder listing, attachment filename, message
 - Nonce-delimited data blocks (`wrap_untrusted_content`): untrusted mail output is wrapped inside `<UNTRUSTED_THIRD_PARTY_DATA kind="..." nonce="...">` and a matching closing tag using a fresh 128-bit cryptographic hex nonce per call. Metadata attributes escape `&`, `<`, `>`, `"`, and `'` and collapse line breaks so a crafted header or filename cannot break out of the opening delimiter tag.
 - Explicit truncation and fetch bounds: before fetching a full RFC 822 message via `BODY.PEEK[]`, the client checks `RFC822.SIZE` against the raw fetch ceiling so oversized messages cannot exhaust memory. Truncated message bodies, thread views, search match lists, and PDF page extractions include inline `[TRUNCATED: ...]` markers alongside structured boolean flags.
 - Bounded attachment inspection: `list_attachments` returns metadata only. `get_attachment_text` parses only unencrypted PDF (capped at 50 pages), TXT, and CSV attachments in memory within `PROTON_MCP_MAX_RECEIVED_ATTACHMENT_BYTES` (10 MiB default, 25 MiB hard cap), never writing files to disk or executing content.
-- Registration-time `--read-only` mode: starting with `serve --read-only` omits all six write tools from the FastMCP instance.
+- Registration-time `--read-only` mode: starting with `serve --read-only` omits all six write tools from the `MCPServer` instance.
 - Redacted append-only audit log: every tool invocation appends one JSON line (`O_APPEND | O_NOFOLLOW`, mode `0600`) to `audit.jsonl` inside the private state directory, recording the UTC ISO-8601 timestamp, tool name, outcome (`ok` or `error_code`), and call arguments with `body_text` and secret-bearing fields redacted to character counts (`{"redacted": true, "chars": N}`).
 
 ### Out-of-scope threats

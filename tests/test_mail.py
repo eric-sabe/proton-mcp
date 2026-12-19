@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import datetime
 import imaplib
 import re
 import ssl
@@ -12,8 +13,12 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.x509.oid import NameOID
 
-from proton_safe_mcp.errors import BridgeError
+from proton_safe_mcp.errors import BridgeError, ConfigurationError
 from proton_safe_mcp.mail import (
     ProtonBridgeClient,
     _decode_header,
@@ -23,6 +28,50 @@ from proton_safe_mcp.mail import (
     _safe_search_text,
 )
 from proton_safe_mcp.message_ids import parse_message_ids
+from proton_safe_mcp.platform_services import services
+
+
+def _build_test_cert(common_name: str = "127.0.0.1") -> tuple[bytes, bytes]:
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, common_name)])
+    now = datetime.datetime.now(datetime.UTC)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(subject)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(minutes=5))
+        .not_valid_after(now + datetime.timedelta(days=1))
+        .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+        .sign(key, hashes.SHA256())
+    )
+    return (
+        cert.public_bytes(serialization.Encoding.PEM),
+        cert.public_bytes(serialization.Encoding.DER),
+    )
+
+
+_TEST_CERT_PEM, _TEST_CERT_DER = _build_test_cert("127.0.0.1")
+_OTHER_CERT_PEM, _OTHER_CERT_DER = _build_test_cert("rotated-bridge")
+
+
+class _FakePinnedSocket:
+    def __init__(self, der_bytes: bytes) -> None:
+        self._der_bytes = der_bytes
+
+    def getpeercert(self, *, binary_form: bool = False) -> bytes | None:
+        return self._der_bytes if binary_form else None
+
+
+def _pin_cert(
+    settings: Any,
+    *,
+    cert_pem: bytes = _TEST_CERT_PEM,
+    der_bytes: bytes = _TEST_CERT_DER,
+) -> _FakePinnedSocket:
+    services().write_private_file(settings.pinned_cert_path, cert_pem)
+    return _FakePinnedSocket(der_bytes)
 
 
 def _client_with(settings: Any, fake_imap: Any) -> ProtonBridgeClient:
@@ -224,16 +273,18 @@ class InMemoryIMAP:
 
 def test_imap_byte_capabilities_are_normalized(monkeypatch, settings):
     enabled: list[str] = []
+    pinned_sock = _pin_cert(settings)
 
     class FakeIMAP:
         error = imaplib.IMAP4.error
         capabilities = (b"IMAP4REV1", b"UTF8=ACCEPT")
-        sock = object()
+        sock = pinned_sock
 
         def __init__(self, *_args: Any, **_kwargs: Any) -> None:
             pass
 
         def starttls(self, *, ssl_context: ssl.SSLContext) -> tuple[str, list[bytes]]:
+            assert ssl_context.verify_mode == ssl.CERT_REQUIRED
             return "OK", [b"Begin TLS"]
 
         def login(self, user: str, password: str) -> tuple[str, list[bytes]]:
@@ -246,15 +297,74 @@ def test_imap_byte_capabilities_are_normalized(monkeypatch, settings):
         def logout(self) -> tuple[str, list[bytes]]:
             return "BYE", [b"Logged out"]
 
-    monkeypatch.setattr(
-        "proton_safe_mcp.mail.get_bridge_password", lambda _user, **_kwargs: "password"
-    )
+    monkeypatch.setattr("proton_safe_mcp.mail.get_bridge_password", lambda _user: "password")
     monkeypatch.setattr("proton_safe_mcp.mail.imaplib.IMAP4", FakeIMAP)
 
     with ProtonBridgeClient(settings).connection():
         pass
 
     assert enabled == ["UTF8=ACCEPT"]
+
+
+def test_default_connection_fails_closed_when_certificate_is_unpinned(monkeypatch, settings):
+    monkeypatch.setattr("proton_safe_mcp.mail.get_bridge_password", lambda _user: "secret")
+    monkeypatch.setattr(
+        "proton_safe_mcp.mail.imaplib.IMAP4",
+        lambda *_args, **_kwargs: pytest.fail("must not connect without a pinned certificate"),
+    )
+
+    with pytest.raises(ConfigurationError) as caught:
+        ProtonBridgeClient(settings).probe()
+    assert caught.value.code == "CERT_MISSING"
+
+
+def test_default_connection_fails_closed_before_login_on_peer_certificate_mismatch(
+    monkeypatch, settings
+):
+    _pin_cert(settings)
+    events: list[str] = []
+
+    class MismatchedPeerIMAP:
+        error = imaplib.IMAP4.error
+        capabilities = (b"IMAP4REV1",)
+        sock = _FakePinnedSocket(_OTHER_CERT_DER)
+
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def starttls(self, *, ssl_context: ssl.SSLContext) -> tuple[str, list[bytes]]:
+            assert ssl_context.verify_mode == ssl.CERT_REQUIRED
+            events.append("starttls")
+            return "OK", [b"Begin TLS"]
+
+        def login(self, _user: str, _password: str) -> tuple[str, list[bytes]]:
+            pytest.fail("LOGIN must never run when the peer certificate mismatches")
+
+        def logout(self) -> tuple[str, list[bytes]]:
+            events.append("logout")
+            return "BYE", [b"Logged out"]
+
+    monkeypatch.setattr("proton_safe_mcp.mail.get_bridge_password", lambda _user: "secret")
+    monkeypatch.setattr("proton_safe_mcp.mail.imaplib.IMAP4", MismatchedPeerIMAP)
+
+    with pytest.raises(BridgeError) as caught:
+        ProtonBridgeClient(settings).probe()
+    assert caught.value.code == "BRIDGE_TLS_MISMATCH"
+    assert events == ["starttls", "logout"]
+
+    class HandshakeMismatchIMAP(MismatchedPeerIMAP):
+        def starttls(self, *, ssl_context: ssl.SSLContext) -> tuple[str, list[bytes]]:
+            assert ssl_context.verify_mode == ssl.CERT_REQUIRED
+            events.append("starttls_verify_error")
+            raise ssl.SSLCertVerificationError(1, "certificate verify failed")
+
+    events.clear()
+    monkeypatch.setattr("proton_safe_mcp.mail.imaplib.IMAP4", HandshakeMismatchIMAP)
+
+    with pytest.raises(BridgeError) as handshake_caught:
+        ProtonBridgeClient(settings).probe()
+    assert handshake_caught.value.code == "BRIDGE_TLS_MISMATCH"
+    assert events == ["starttls_verify_error", "logout"]
 
 
 def test_ssl_context_builder_verifies_peer_before_sending_login(monkeypatch, settings):
@@ -775,11 +885,12 @@ def test_get_attachment_text_rejects_missing_index_and_oversized_payload(setting
 def test_transient_disconnect_is_private_and_next_call_reconnects(monkeypatch, settings):
     attempts = 0
     abort_error = imaplib.IMAP4.abort
+    pinned_sock = _pin_cert(settings)
 
     class FakeIMAP:
         error = imaplib.IMAP4.error
         capabilities = (b"IMAP4REV1",)
-        sock = object()
+        sock = pinned_sock
 
         def __init__(self, *_args: Any, **_kwargs: Any) -> None:
             nonlocal attempts
@@ -818,6 +929,8 @@ def test_transient_disconnect_is_private_and_next_call_reconnects(monkeypatch, s
 
 
 def test_reconnect_failure_is_bounded_and_private(monkeypatch, settings):
+    _pin_cert(settings)
+
     def fail_to_connect(*_args: Any, **_kwargs: Any) -> Any:
         raise OSError("bridge-secret at /home/private/socket")
 
@@ -1011,16 +1124,18 @@ def test_out_of_range_arguments_are_rejected_before_any_connection(settings, cal
 def test_handshake_failures_never_echo_the_bridge_password(
     monkeypatch, settings, failing_step, expected
 ):
+    pinned_sock = _pin_cert(settings)
+
     class FakeIMAP:
         error = imaplib.IMAP4.error
         capabilities = (b"IMAP4REV1",)
-        sock = object()
+        sock = pinned_sock
 
         def __init__(self, *_args: Any, **_kwargs: Any) -> None:
             pass
 
         def starttls(self, *, ssl_context: ssl.SSLContext) -> tuple[str, list[bytes]]:
-            assert ssl_context.verify_mode is not None
+            assert ssl_context.verify_mode == ssl.CERT_REQUIRED
             return ("NO" if failing_step == "starttls" else "OK"), [b"Begin TLS"]
 
         def login(self, _user: str, _password: str) -> tuple[str, list[bytes]]:
@@ -1042,6 +1157,7 @@ def test_handshake_failures_never_echo_the_bridge_password(
 
 
 def test_tls_and_protocol_errors_are_bounded(monkeypatch, settings):
+    _pin_cert(settings)
     protocol_error = imaplib.IMAP4.error
 
     class TLSFailingIMAP:

@@ -31,6 +31,7 @@ from .sanitize import (
     wrap_untrusted_content,
 )
 from .secrets import get_bridge_password
+from .tls_pin import build_pinned_ssl_context, load_pinned_certificate, verify_peer_certificate
 
 MAX_SUBJECT_CHARS = 998
 MAX_THREAD_SEARCH_IDS = 25
@@ -248,28 +249,26 @@ class ProtonBridgeClient:
 
     @contextmanager
     def connection(self, *, password: str | None = None) -> Iterator[imaplib.IMAP4]:
-        """Open an authenticated loopback IMAP session.
+        """Open an authenticated loopback IMAP session with pinned STARTTLS verification.
 
         ``password`` lets setup verify a candidate credential in memory before storing it.
-        When ``ssl_context_builder`` is configured, its peer verifier runs immediately after
-        STARTTLS and before LOGIN so a mismatched Bridge certificate never receives the
-        Bridge password.
+        Peer certificate verification runs immediately after STARTTLS and before LOGIN so a
+        mismatched Bridge certificate never receives the Bridge password.
         """
         if password is None:
-            password = get_bridge_password(
-                self.settings.bridge_user,
-                allow_environment=False,
-            )
+            password = get_bridge_password(self.settings.bridge_user)
         client: imaplib.IMAP4 | None = None
         try:
             if self.ssl_context_builder is not None:
                 context, peer_verifier = self.ssl_context_builder()
             else:
-                context = ssl.create_default_context()
-                context.minimum_version = ssl.TLSVersion.TLSv1_2
-                context.check_hostname = False
-                context.verify_mode = ssl.CERT_NONE
-                peer_verifier = None
+                pinned = load_pinned_certificate(self.settings.pinned_cert_path)
+                context = build_pinned_ssl_context(pinned)
+
+                def _verify_pinned_peer(sock: Any) -> None:
+                    verify_peer_certificate(sock, pinned)
+
+                peer_verifier = _verify_pinned_peer
 
             client = imaplib.IMAP4(self.settings.bridge_host, self.settings.imap_port, timeout=30)
             try:
@@ -296,6 +295,10 @@ class ProtonBridgeClient:
             if "UTF8=ACCEPT" in capabilities:
                 client.enable("UTF8=ACCEPT")
             yield client
+        except ssl.SSLCertVerificationError as exc:
+            raise BridgeError(
+                "Proton Bridge TLS certificate mismatch", code="BRIDGE_TLS_MISMATCH"
+            ) from exc
         except ssl.SSLError as exc:
             raise BridgeError("Proton Bridge TLS error", code="BRIDGE_TLS_FAILED") from exc
         except _IMAP_ABORT as exc:
