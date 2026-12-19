@@ -19,7 +19,6 @@ from html.parser import HTMLParser
 from typing import Any
 
 from .addresses import validate_address
-from .attachments import Attachment
 from .config import Settings
 from .errors import BridgeError, ProtonMCPError
 from .message_ids import build_references, parse_message_ids, validate_message_id
@@ -91,9 +90,9 @@ _REPLY_PREFIX = re.compile(r"re\s*(?:\[\d{1,3}\])?\s*:", re.IGNORECASE)
 def _reply_subject(subject: str) -> str:
     """Suggest a reply subject, without stacking a second ``Re:`` on an existing one.
 
-    The source subject is attacker-controlled, so whitespace is collapsed — which removes
-    any CR or LF a crafted encoded-word may have decoded to — and the result is bounded to
-    what the draft tool will accept as a subject.
+    The source subject is attacker-controlled, so whitespace is collapsed (which removes any
+    CR or LF a crafted encoded-word may have decoded to) and the result is bounded to what
+    the draft tool accepts as a subject.
     """
     collapsed = re.sub(r"\s+", " ", subject).strip()
     if _REPLY_PREFIX.match(collapsed):
@@ -117,8 +116,7 @@ def _header_text(message: Message, name: str) -> str:
 
     A crafted ``Message-ID: <>`` or ``Message-ID: <`` makes the email package's structured
     header parser raise IndexError on Python 3.11. Headers are attacker-controlled, so an
-    unparsable one is reported as absent rather than aborting the read that touched it —
-    which for a listing would otherwise be every message, not just the crafted one.
+    unparsable one is reported as absent instead of aborting the read that touched it.
     """
     try:
         return str(message.get(name, "")).strip()
@@ -223,8 +221,8 @@ class ProtonBridgeClient:
             try:
                 status, _ = client.login(self.settings.bridge_user, password)
             except _IMAP_ABORT:
-                # A dropped connection is not a rejected credential; let the outer handler
-                # report it as a connection problem rather than a wrong password.
+                # A dropped connection is a transport fault, so let the outer handler report
+                # it with BRIDGE_CONNECTION_FAILED.
                 raise
             except _IMAP_ERROR as exc:
                 # imaplib raises rather than returning NO for a refused LOGIN. An error on
@@ -436,16 +434,15 @@ class ProtonBridgeClient:
                 ),
             }
 
-    def append_draft(
+    def create_draft(
         self,
         *,
         from_address: str,
         to: tuple[str, ...],
-        cc: tuple[str, ...],
-        bcc: tuple[str, ...],
+        cc: tuple[str, ...] = (),
+        bcc: tuple[str, ...] = (),
         subject: str,
         body_text: str,
-        attachments: tuple[Attachment, ...],
         reply_to_uid: str | None = None,
         reply_to_folder: str | None = None,
         reply_to_message_id: str | None = None,
@@ -455,6 +452,18 @@ class ProtonBridgeClient:
         # the From header, whatever an earlier layer resolved.
         if from_address not in self.settings.sender_addresses:
             raise BridgeError("Sender address is not configured for this account")
+        if not to:
+            raise BridgeError("At least one To recipient is required")
+        if len(to) + len(cc) + len(bcc) > 25:
+            raise BridgeError("A draft may contain at most 25 recipients")
+        for address in (*to, *cc, *bcc):
+            validate_address(address, error=BridgeError)
+        if "\r" in subject or "\n" in subject or len(subject) > MAX_SUBJECT_CHARS:
+            raise BridgeError("Subject contains a line break or is too long")
+        if not body_text or len(body_text) > self.settings.max_body_chars:
+            raise BridgeError(
+                f"body_text must contain 1 to {self.settings.max_body_chars} characters"
+            )
         if (reply_to_uid is None) != (reply_to_message_id is None):
             raise BridgeError("Replying needs both reply_to_uid and reply_to_message_id")
         if reply_to_uid is not None and allow_unthreaded_reply is not True:
@@ -481,7 +490,6 @@ class ProtonBridgeClient:
                 bcc=bcc,
                 subject=subject,
                 body_text=body_text,
-                attachments=attachments,
                 in_reply_to=reply_to_message_id,
                 references=references,
             )
@@ -503,7 +511,6 @@ class ProtonBridgeClient:
             "cc": list(cc),
             "bcc_count": len(bcc),
             "subject": subject,
-            "attachment_names": [item.filename for item in attachments],
             "sent": False,
         }
         if references:
@@ -516,6 +523,8 @@ class ProtonBridgeClient:
             result["threading_notice"] = REPLY_THREADING_NOTICE
         return result
 
+    append_draft = create_draft
+
     @staticmethod
     def _draft_message(
         *,
@@ -525,7 +534,6 @@ class ProtonBridgeClient:
         bcc: tuple[str, ...],
         subject: str,
         body_text: str,
-        attachments: tuple[Attachment, ...],
         in_reply_to: str | None,
         references: tuple[str, ...],
     ) -> EmailMessage:
@@ -541,8 +549,8 @@ class ProtonBridgeClient:
             message["Bcc"] = ", ".join(bcc)
         message["Subject"] = subject
         # Both values are validated bracketed Message-IDs, so neither can fold into a header
-        # of its own. They are the only thing replying adds: the body stays exactly as
-        # supplied, and the recipients stay exactly what the client passed.
+        # of its own. They are the only thing replying adds: the body stays as supplied, and
+        # the recipients stay what the client passed.
         if in_reply_to is not None and references:
             message["In-Reply-To"] = in_reply_to
             message["References"] = " ".join(references)
@@ -551,25 +559,16 @@ class ProtonBridgeClient:
         # escaped HTML alternative keeps the draft in the default "Normal" rich-text mode while
         # the plain-text part stays authoritative for clients that prefer it.
         message.add_alternative(_body_as_html(body_text), subtype="html")
-        for attachment in attachments:
-            maintype, subtype = attachment.content_type.split("/", 1)
-            message.add_attachment(
-                attachment.data,
-                maintype=maintype,
-                subtype=subtype,
-                filename=attachment.filename,
-            )
         return message
 
     def _verified_reply_references(
         self, client: imaplib.IMAP4, uid: str, folder: str, message_id: str
     ) -> tuple[str, ...]:
-        """Re-read the parent's headers and bind the thread to the message the user saw.
+        """Re-read the parent's headers and bind the thread to the message read earlier.
 
-        A UID on its own would let the mailbox change between the confirmation and this
-        write. The client has to repeat the Message-ID it showed the user, and the reply is
-        refused unless the message at that UID still carries exactly that value — the same
-        reverification the staged attachment tokens get.
+        A UID on its own would let the mailbox change between reading and writing. The client
+        repeats the Message-ID it observed, and the reply is refused unless the message at
+        that UID still carries that exact value.
         """
         _require_uid(uid)
         self._select(client, folder)

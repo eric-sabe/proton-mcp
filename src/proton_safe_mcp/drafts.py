@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 from .addresses import validate_address
-from .attachments import Attachment
 from .config import Settings
 from .errors import DraftError
 from .message_ids import validate_message_id
@@ -37,12 +37,12 @@ def resolve_reply_target(
     """Validate the reply-threading inputs and return them resolved.
 
     ``reply_to_uid`` and ``reply_to_message_id`` are both present or both absent, because a
-    UID identifies which message to thread onto and the identifier is what binds that to the
-    message the user confirmed. ``reply_to_folder`` is optional alongside them, defaulting to
-    INBOX, and is rejected on its own.
+    UID identifies which message to thread onto and the Message-ID binds that UID to the
+    specific message read earlier. ``reply_to_folder`` is optional alongside them, defaulting
+    to INBOX, and is rejected on its own.
 
-    Threading is the whole of what replying adds. The parent message contributes no
-    recipient, no subject, and no body here: those stay explicit inputs.
+    Threading is all that replying adds. The parent message contributes no recipient, no
+    subject, and no body here: those stay explicit inputs.
     """
     if reply_to_uid is None and reply_to_message_id is None:
         if reply_to_folder is not None:
@@ -51,10 +51,7 @@ def resolve_reply_target(
             )
         return None, None, None
     if reply_to_uid is None or reply_to_message_id is None:
-        raise DraftError(
-            "Replying in a thread requires both reply_to_uid and reply_to_message_id, copied "
-            "from the same get_reply_context result"
-        )
+        raise DraftError("Replying in a thread requires both reply_to_uid and reply_to_message_id")
     if not reply_to_uid.isdigit():
         raise DraftError("reply_to_uid must contain digits only")
     folder = "INBOX" if reply_to_folder is None else reply_to_folder
@@ -71,8 +68,6 @@ class DraftContent:
     bcc: tuple[str, ...]
     subject: str
     body_text: str
-    attachment_tokens: tuple[str, ...]
-    attachments: tuple[Attachment, ...]
     reply_to_uid: str | None = None
     reply_to_folder: str | None = None
     reply_to_message_id: str | None = None
@@ -82,13 +77,11 @@ def validate_draft(
     settings: Settings,
     *,
     from_address: str | None,
-    to: list[str],
-    cc: list[str],
-    bcc: list[str],
+    to: Sequence[str],
+    cc: Sequence[str] = (),
+    bcc: Sequence[str] = (),
     subject: str,
     body_text: str,
-    attachment_tokens: list[str],
-    attachments: list[Attachment],
     reply_to_uid: str | None = None,
     reply_to_folder: str | None = None,
     reply_to_message_id: str | None = None,
@@ -113,14 +106,6 @@ def validate_draft(
         raise DraftError("Subject contains a line break or is too long")
     if (not body_text and not preserve_empty_body) or len(body_text) > settings.max_body_chars:
         raise DraftError(f"body_text must contain 1 to {settings.max_body_chars} characters")
-    if len(attachment_tokens) != len(attachments):
-        raise DraftError("Attachment token resolution mismatch")
-    if len(attachments) > 10:
-        raise DraftError("A draft may contain at most 10 attachments")
-    if sum(item.size_bytes for item in attachments) > settings.max_attachment_bytes:
-        raise DraftError("Combined attachment size exceeds the configured per-draft maximum")
-    if len({item.upload_id for item in attachments}) != len(attachments):
-        raise DraftError("Duplicate attachments are not allowed")
     return DraftContent(
         from_address=sender,
         to=recipients,
@@ -128,8 +113,6 @@ def validate_draft(
         bcc=bcc_values,
         subject=subject,
         body_text=body_text,
-        attachment_tokens=tuple(attachment_tokens),
-        attachments=tuple(attachments),
         reply_to_uid=reply_uid,
         reply_to_folder=reply_folder,
         reply_to_message_id=reply_message_id,

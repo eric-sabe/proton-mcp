@@ -9,7 +9,6 @@ from email.parser import BytesParser
 
 import pytest
 
-from proton_safe_mcp.attachments import Attachment
 from proton_safe_mcp.errors import BridgeError
 from proton_safe_mcp.mail import (
     MAX_CANDIDATE_RECIPIENTS,
@@ -380,7 +379,7 @@ def test_source_contains_no_smtp_sender():
     assert "send_message(" not in source
 
 
-def test_append_draft_keeps_bcc_and_attachment_but_never_sends(settings):
+def test_create_draft_keeps_bcc_and_never_sends(settings):
     captured = {}
 
     class FakeIMAP:
@@ -395,29 +394,19 @@ def test_append_draft_keeps_bcc_and_attachment_but_never_sends(settings):
         yield FakeIMAP()
 
     client.connection = fake_connection
-    attachment = Attachment(
-        upload_id="a" * 32,
-        filename="brief.pdf",
-        content_type="application/pdf",
-        size_bytes=8,
-        sha256="b" * 64,
-        data=b"%PDF-1.7",
-    )
-    result = client.append_draft(
+    result = client.create_draft(
         from_address="user@example.com",
         to=("recipient@example.com",),
         cc=(),
         bcc=("private@example.com",),
         subject="Project brief",
-        body_text="Please review the attachment.",
-        attachments=(attachment,),
+        body_text="Please review the brief.",
     )
 
     message = BytesParser(policy=policy.default).parsebytes(captured["payload"])
     assert captured["folder"] == "Drafts"
     assert captured["flags"] == "(\\Draft)"
     assert message["Bcc"] == "private@example.com"
-    assert next(iter(message.iter_attachments())).get_filename() == "brief.pdf"
     assert result["sent"] is False
 
 
@@ -437,10 +426,9 @@ def _appended_draft(settings, **overrides):
         "bcc": (),
         "subject": "Project brief",
         "body_text": "Please review.",
-        "attachments": (),
     }
     fields.update(overrides)
-    _client_with(settings, FakeIMAP()).append_draft(**fields)
+    _client_with(settings, FakeIMAP()).create_draft(**fields)
     return BytesParser(policy=policy.default).parsebytes(captured["payload"])
 
 
@@ -453,24 +441,6 @@ def test_append_draft_offers_both_plain_text_and_html_for_protons_normal_mode(se
     assert subtypes == ["plain", "html"]
     assert message.get_body(("plain",)).get_content().strip() == "Please review."
     assert "<p>Please review.</p>" in message.get_body(("html",)).get_content()
-
-
-def test_append_draft_keeps_the_html_alternative_alongside_attachments(settings):
-    attachment = Attachment(
-        upload_id="a" * 32,
-        filename="brief.pdf",
-        content_type="application/pdf",
-        size_bytes=8,
-        sha256="b" * 64,
-        data=b"%PDF-1.7",
-    )
-
-    message = _appended_draft(settings, attachments=(attachment,))
-
-    assert message.get_content_type() == "multipart/mixed"
-    assert message.get_body(("plain",)) is not None
-    assert message.get_body(("html",)) is not None
-    assert [item.get_filename() for item in message.iter_attachments()] == ["brief.pdf"]
 
 
 def test_html_alternative_escapes_a_body_that_quotes_untrusted_mail(settings):
@@ -523,7 +493,6 @@ def test_append_draft_failure_surfaces_the_bridge_response(settings):
             bcc=(),
             subject="Project brief",
             body_text="Please review.",
-            attachments=(),
         )
 
 
@@ -885,7 +854,6 @@ def test_append_draft_uses_the_requested_configured_alias(settings):
         bcc=(),
         subject="Project brief",
         body_text="Please review.",
-        attachments=(),
     )
 
     message = BytesParser(policy=policy.default).parsebytes(captured["payload"])
@@ -908,7 +876,6 @@ def test_append_draft_refuses_a_sender_outside_the_startup_allowlist(settings):
             bcc=(),
             subject="Project brief",
             body_text="Please review.",
-            attachments=(),
         )
 
 
@@ -1021,7 +988,6 @@ def _reply_fields(settings, **overrides):
         "bcc": (),
         "subject": "Re: Project brief",
         "body_text": "Answering below.",
-        "attachments": (),
         "reply_to_uid": "42",
         "reply_to_message_id": "<parent@example.com>",
         "allow_unthreaded_reply": True,

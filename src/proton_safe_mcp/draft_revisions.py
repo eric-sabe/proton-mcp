@@ -6,10 +6,10 @@ import hashlib
 import imaplib
 import json
 import re
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from dataclasses import asdict, dataclass
 from email import policy
-from email.message import EmailMessage, MIMEPart
+from email.message import EmailMessage
 from email.parser import BytesParser
 from email.utils import getaddresses, make_msgid
 from pathlib import Path
@@ -17,31 +17,31 @@ from typing import Any
 
 from filelock import FileLock, Timeout
 
-from .attachments import Attachment
 from .drafts import validate_draft
 from .errors import BridgeError, DraftError
 from .mail import (
     ProtonBridgeClient,
     _body_as_html,
     _capability_name,
+    _decode_header,
     _header_text,
     _safe_search_text,
 )
 from .message_ids import validate_message_id
 from .platform_services import services
+from .sanitize import strip_untrusted_text
 
 
 @dataclass(frozen=True)
 class DraftChanges:
-    """Only supplied fields change. Empty lists explicitly remove optional recipients or files."""
+    """Only supplied fields change. Empty lists clear optional recipients."""
 
-    subject: str | None
-    body_text: str | None
-    to: list[str] | None
-    cc: list[str] | None
-    bcc: list[str] | None
-    from_address: str | None
-    attachment_tokens: list[str] | None
+    subject: str | None = None
+    body_text: str | None = None
+    to: list[str] | None = None
+    cc: list[str] | None = None
+    bcc: list[str] | None = None
+    from_address: str | None = None
 
 
 def _find(client: imaplib.IMAP4, message_id: str) -> str | None:
@@ -100,6 +100,13 @@ def _body(message: EmailMessage) -> str:
     return ProtonBridgeClient._body_as_text(part).replace("\r\n", "\n")
 
 
+def _clean_filename(raw_name: str | None) -> str:
+    if not raw_name:
+        return "unnamed"
+    cleaned = re.sub(r"\s+", " ", strip_untrusted_text(_decode_header(raw_name))).strip()
+    return cleaned or "unnamed"
+
+
 def _preview(message: EmailMessage, body: str) -> dict[str, Any]:
     return {
         "from": _header_text(message, "From"),
@@ -108,7 +115,7 @@ def _preview(message: EmailMessage, body: str) -> dict[str, Any]:
         "bcc": _addresses(message, "Bcc"),
         "subject": _header_text(message, "Subject"),
         "body_text": body,
-        "attachment_names": [part.get_filename() or "unnamed" for part in _files(message)],
+        "attachment_names": [_clean_filename(part.get_filename()) for part in _files(message)],
     }
 
 
@@ -124,23 +131,8 @@ def _files(message: EmailMessage) -> Iterator[EmailMessage]:
             yield from _files(part)
 
 
-def _strip_files(message: EmailMessage) -> None:
-    files = set(_files(message))
-
-    def remove(parent: MIMEPart) -> None:
-        if parent.is_multipart():
-            children = list(parent.iter_parts())
-            parent.set_payload([])
-            for child in children:
-                if child not in files:
-                    remove(child)
-                    parent.attach(child)
-
-    remove(message)
-
-
 def _edit(
-    bridge: ProtonBridgeClient, raw: bytes, changes: DraftChanges, staged: list[Attachment]
+    bridge: ProtonBridgeClient, raw: bytes, changes: DraftChanges
 ) -> tuple[EmailMessage, dict[str, Any]]:
     message = BytesParser(policy=policy.default).parsebytes(raw)
     assert isinstance(message, EmailMessage)
@@ -158,14 +150,12 @@ def _edit(
         if changes.subject is not None
         else _header_text(message, "Subject"),
         body_text=body,
-        attachment_tokens=changes.attachment_tokens or [],
-        attachments=staged,
         # Native Proton drafts can be incomplete. An edit does not need to fill in
-        # an untouched field, but an explicitly supplied value follows the creation rules.
+        # an untouched field, while an explicitly supplied value follows creation rules.
         preserve_empty_to=changes.to is None,
         preserve_empty_body=changes.body_text is None,
     )
-    retained = list(_files(message)) if changes.attachment_tokens is None else []
+    retained = list(_files(message))
     if len(retained) > 10:
         raise DraftError("A draft may contain at most 10 attachments")
     retained_size = 0
@@ -199,13 +189,6 @@ def _edit(
             message.make_mixed()
             for part in retained:
                 message.attach(part)
-    elif changes.attachment_tokens is not None:
-        _strip_files(message)
-    for attachment in staged:
-        maintype, subtype = attachment.content_type.split("/", 1)
-        message.add_attachment(
-            attachment.data, maintype=maintype, subtype=subtype, filename=attachment.filename
-        )
     return message, _preview(message, body)
 
 
@@ -226,7 +209,6 @@ def revise_draft(
     bridge: ProtonBridgeClient,
     message_id: str,
     changes: DraftChanges,
-    load_attachment: Callable[[str], Attachment],
 ) -> dict[str, Any]:
     """Serialize revisions across local clients. Record identities only until cleanup finishes."""
     message_id = validate_message_id(message_id)
@@ -273,8 +255,7 @@ def revise_draft(
                         "Draft no longer exists in Drafts. Use the latest saved version."
                     )
                 raw = _read(client, old_uid, message_id, limit)
-                staged = [load_attachment(token) for token in changes.attachment_tokens or []]
-                message, preview = _edit(bridge, raw, changes, staged)
+                message, preview = _edit(bridge, raw, changes)
                 new_id = make_msgid(domain="draft.proton-safe.invalid")
                 message["Message-ID"] = new_id
                 payload = message.as_bytes(policy=policy.SMTP)
@@ -296,8 +277,8 @@ def revise_draft(
                 if new_uid == old_uid:
                     raise BridgeError("Bridge returned the original as its own replacement")
                 if _digest(_read(client, old_uid, message_id, limit)) != state["old_hash"]:
-                    # Proton can be editing the original outside our local lock. Keep that
-                    # edit and withdraw our unused copy only if nobody has changed it either.
+                    # Proton can edit the original outside our local lock. Keep that edit and
+                    # withdraw our unused copy only if nobody has changed it either.
                     if _digest(_read(client, new_uid, new_id, limit)) == state.get("new_hash"):
                         status, _ = client.uid("MOVE", new_uid, "Trash")
                         if status == "OK" and _find(client, new_id) is None:
