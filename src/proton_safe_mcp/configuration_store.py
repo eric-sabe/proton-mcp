@@ -53,6 +53,7 @@ class StoredConfiguration:
     bridge_user: str
     imap_port: int = 1143
     aliases: tuple[str, ...] = ()
+    read_only: bool = False
     state_dir: Path | None = None
     limits: dict[str, int] = field(default_factory=dict)
 
@@ -109,8 +110,8 @@ def _parse_paths(table: dict[str, Any]) -> Path | None:
     return candidate
 
 
-def _parse_bridge(table: dict[str, Any]) -> tuple[str, int, tuple[str, ...]]:
-    _require_no_extra_keys(table, {"user", "imap_port", "aliases"}, "[bridge]")
+def _parse_bridge(table: dict[str, Any]) -> tuple[str, int, tuple[str, ...], bool]:
+    _require_no_extra_keys(table, {"user", "imap_port", "aliases", "read_only"}, "[bridge]")
     raw_user = table.get("user")
     if not isinstance(raw_user, str) or not raw_user.strip():
         raise _fail("[bridge].user is required", "CONFIG_INVALID")
@@ -143,7 +144,11 @@ def _parse_bridge(table: dict[str, Any]) -> tuple[str, int, tuple[str, ...]]:
             continue
         seen.add(address.casefold())
         aliases.append(address)
-    return user, port, tuple(aliases)
+
+    raw_read_only = table.get("read_only", False)
+    if not isinstance(raw_read_only, bool):
+        raise _fail("[bridge].read_only must be a boolean", "CONFIG_INVALID")
+    return user, port, tuple(aliases), raw_read_only
 
 
 def parse(text: str) -> StoredConfiguration:
@@ -174,12 +179,13 @@ def parse(text: str) -> StoredConfiguration:
     bridge = document.get("bridge")
     if not isinstance(bridge, dict):
         raise _fail("[bridge] is required", "CONFIG_INVALID")
-    user, port, aliases = _parse_bridge(bridge)
+    user, port, aliases, read_only = _parse_bridge(bridge)
 
     return StoredConfiguration(
         bridge_user=user,
         imap_port=port,
         aliases=aliases,
+        read_only=read_only,
         state_dir=_parse_paths(document.get("paths", {})),
         limits=_parse_limits(document.get("limits", {})),
     )
@@ -236,6 +242,8 @@ def render(configuration: StoredConfiguration) -> str:
         f"imap_port = {configuration.imap_port}",
         f"aliases = [{aliases}]",
     ]
+    if configuration.read_only:
+        lines.append("read_only = true")
     if configuration.limits:
         lines += ["", "[limits]"]
         lines += [f"{key} = {configuration.limits[key]}" for key in sorted(configuration.limits)]

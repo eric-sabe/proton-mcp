@@ -22,8 +22,8 @@ FIXTURE_USER_SID = "S-1-5-21-1004336348-1177238915-682003330-1001"
 def pytest_configure(config):
     config.addinivalue_line(
         "markers",
-        "posix_only: the subject of the test is a Unix guarantee — a mode, a uid or a "
-        "symlink — that Windows does not have. The Windows equivalent is covered by "
+        "posix_only: the subject of the test is a Unix guarantee (a mode, a uid, or a "
+        "symlink) that Windows does not have. The Windows equivalent is covered by "
         "tests/test_platform_services.py and tests/test_windows_behaviour.py.",
     )
 
@@ -42,7 +42,7 @@ def make_executable():
     """Create a stand-in executable the running platform will agree to launch.
 
     The name carries the platform's suffix, so a test that needs a discoverable client
-    or runtime works on both systems instead of quietly finding nothing on Windows.
+    or runtime works on both systems instead of silently finding nothing on Windows.
     """
     from proton_safe_mcp.platform_services import services
 
@@ -60,8 +60,8 @@ def make_executable():
 def as_windows(monkeypatch, tmp_path):
     """Run the block against the Windows services, with only the Win32 calls stubbed.
 
-    Everything this product decides — where files go, what may be launched, what a
-    child inherits, which credential entries a self-test owns — is ordinary Python and
+    Everything this product decides (where files go, what may be launched, what a
+    child inherits, which credential entries a self-test owns) is ordinary Python and
     runs here. Only the four calls that ask Windows itself for a folder, an identity or
     a security descriptor are replaced, because this machine has none of them.
     """
@@ -92,8 +92,15 @@ def windows_executable(as_windows, tmp_path):
 
 @pytest.fixture(autouse=True)
 def _no_inherited_aliases(monkeypatch):
-    """Keep the sender allowlist under test control, whatever the developer's shell exports."""
-    monkeypatch.delenv("PROTON_BRIDGE_ALIASES", raising=False)
+    """Keep environment settings under test control, whatever the developer's shell exports."""
+    for variable in (
+        "PROTON_BRIDGE_ALIASES",
+        "PROTON_BRIDGE_HOST",
+        "PROTON_BRIDGE_PASSWORD",
+        "PROTON_BRIDGE_PASS",
+        "PROTON_MCP_READ_ONLY",
+    ):
+        monkeypatch.delenv(variable, raising=False)
 
 
 @pytest.fixture
@@ -101,7 +108,6 @@ def settings(tmp_path):
     value = Settings(
         bridge_user="user@example.com",
         sender_addresses=("user@example.com", "alias@example.com"),
-        bridge_host="127.0.0.1",
         imap_port=1143,
         state_dir=tmp_path / "state",
         max_attachment_bytes=2 * 1024 * 1024,
@@ -190,9 +196,15 @@ def write_managed_config():
     from proton_safe_mcp.configuration_store import StoredConfiguration
     from proton_safe_mcp.configuration_store import write as write_configuration
 
-    def write(path, *, user="person@example.com", port=1143, aliases=()):
+    def write(path, *, user="person@example.com", port=1143, aliases=(), read_only=False):
         write_configuration(
-            StoredConfiguration(bridge_user=user, imap_port=port, aliases=tuple(aliases)), path
+            StoredConfiguration(
+                bridge_user=user,
+                imap_port=port,
+                aliases=tuple(aliases),
+                read_only=read_only,
+            ),
+            path,
         )
         return path
 
