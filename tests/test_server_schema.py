@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import io
 import json
 import stat
 from contextlib import contextmanager
@@ -15,6 +16,7 @@ from typing import Any
 import pytest
 from mcp.client.client import Client
 from mcp.server.mcpserver import MCPServer
+from pypdf import PdfWriter
 from test_mail import InMemoryIMAP
 
 import proton_safe_mcp.server as server_mod
@@ -31,9 +33,9 @@ from proton_safe_mcp.mail import ProtonBridgeClient
 from proton_safe_mcp.platform_services import services
 from proton_safe_mcp.server import READ_TOOL_NAMES, WRITE_TOOL_NAMES, create_server
 
-ALL_12_TOOLS = frozenset(READ_TOOL_NAMES + WRITE_TOOL_NAMES)
+ALL_14_TOOLS = frozenset(READ_TOOL_NAMES + WRITE_TOOL_NAMES)
 READ_6_TOOLS = frozenset(READ_TOOL_NAMES)
-WRITE_6_TOOLS = frozenset(WRITE_TOOL_NAMES)
+WRITE_8_TOOLS = frozenset(WRITE_TOOL_NAMES)
 
 
 @pytest.fixture(autouse=True)
@@ -41,6 +43,14 @@ def _reset_pinned_settings():
     config.set_startup_settings(None)
     yield
     config.set_startup_settings(None)
+
+
+def _sample_pdf_bytes() -> bytes:
+    writer = PdfWriter()
+    writer.add_blank_page(width=200, height=200)
+    buffer = io.BytesIO()
+    writer.write(buffer)
+    return buffer.getvalue()
 
 
 def _seed_imap_store() -> InMemoryIMAP:
@@ -56,6 +66,12 @@ def _seed_imap_store() -> InMemoryIMAP:
         maintype="text",
         subtype="csv",
         filename="numbers.csv",
+    )
+    inbox_msg.add_attachment(
+        _sample_pdf_bytes(),
+        maintype="application",
+        subtype="pdf",
+        filename="receipt.pdf",
     )
 
     draft_a = EmailMessage()
@@ -113,7 +129,7 @@ def test_importing_server_module_requires_no_environment_variables(monkeypatch):
     assert callable(reloaded.run)
 
 
-def test_default_server_exposes_exact_12_strict_tools_without_send_or_path(settings):
+def test_default_server_exposes_exact_14_strict_tools_without_send_or_path(settings):
     srv = create_server(settings)
 
     async def _inspect():
@@ -122,8 +138,8 @@ def test_default_server_exposes_exact_12_strict_tools_without_send_or_path(setti
 
     tools = asyncio.run(_inspect())
     by_name = {tool.name: tool for tool in tools}
-    assert set(by_name) == ALL_12_TOOLS
-    assert len(tools) == 12
+    assert set(by_name) == ALL_14_TOOLS
+    assert len(tools) == 14
 
     for name, tool in by_name.items():
         assert "send" not in name.lower()
@@ -156,6 +172,8 @@ def test_read_only_gate_omits_and_rejects_write_tools_across_all_activation_path
     settings, monkeypatch, tmp_path
 ):
     write_call_payloads: dict[str, dict[str, Any]] = {
+        "save_attachment": {"uid": "42", "attachment_index": 1},
+        "save_message_pdf": {"uid": "42"},
         "create_draft": {
             "to": ["bob@example.com"],
             "subject": "Blocked",
@@ -198,7 +216,7 @@ def test_read_only_gate_omits_and_rejects_write_tools_across_all_activation_path
             async with Client(target) as client:
                 listed = {tool.name for tool in (await client.list_tools()).tools}
                 assert listed == READ_6_TOOLS
-                assert listed.isdisjoint(WRITE_6_TOOLS)
+                assert listed.isdisjoint(WRITE_8_TOOLS)
                 for write_tool, payload in write_call_payloads.items():
                     res = await client.call_tool(write_tool, payload)
                     assert res.is_error is True
@@ -207,7 +225,7 @@ def test_read_only_gate_omits_and_rejects_write_tools_across_all_activation_path
         asyncio.run(_verify_surface())
 
 
-def test_extra_arguments_are_rejected_across_all_12_tools(settings, monkeypatch):
+def test_extra_arguments_are_rejected_across_all_14_tools(settings, monkeypatch):
     fake_imap = _seed_imap_store()
     _bind_fake_imap(monkeypatch, fake_imap)
     srv = create_server(settings)
@@ -219,6 +237,8 @@ def test_extra_arguments_are_rejected_across_all_12_tools(settings, monkeypatch)
         "get_thread": {"uid": "42"},
         "list_attachments": {"uid": "42"},
         "get_attachment_text": {"uid": "42", "attachment_index": 0},
+        "save_attachment": {"uid": "42", "attachment_index": 1},
+        "save_message_pdf": {"uid": "42"},
         "create_draft": {
             "to": ["bob@example.com"],
             "subject": "Hello",
@@ -233,7 +253,7 @@ def test_extra_arguments_are_rejected_across_all_12_tools(settings, monkeypatch)
         "set_flags": {"uid": "42", "read": True},
         "apply_label": {"uid": "42", "label": "Receipts"},
     }
-    assert set(valid_base_args) == ALL_12_TOOLS
+    assert set(valid_base_args) == ALL_14_TOOLS
 
     async def _reject_extras() -> None:
         async with Client(srv) as client:
@@ -310,6 +330,20 @@ def test_all_12_tools_forward_operations_and_record_redacted_0600_audit_entries_
             assert not r_att_text.is_error
             outputs["get_attachment_text"] = r_att_text.structured_content
 
+            r_save_att = await client.call_tool(
+                "save_attachment",
+                {"uid": "42", "attachment_index": 1, "folder": "INBOX"},
+            )
+            assert not r_save_att.is_error
+            outputs["save_attachment"] = r_save_att.structured_content
+
+            r_save_msg = await client.call_tool(
+                "save_message_pdf",
+                {"uid": "42", "folder": "INBOX", "max_chars": 5_000, "max_pages": 10},
+            )
+            assert not r_save_msg.is_error
+            outputs["save_message_pdf"] = r_save_msg.structured_content
+
             r_create = await client.call_tool(
                 "create_draft",
                 {
@@ -383,8 +417,12 @@ def test_all_12_tools_forward_operations_and_record_redacted_0600_audit_entries_
     assert outputs["search_messages"]["returned_count"] == 1
     assert outputs["get_message"]["uid"] == "42"
     assert outputs["get_thread"]["returned_count"] == 1
-    assert outputs["list_attachments"]["attachment_count"] == 1
+    assert outputs["list_attachments"]["attachment_count"] == 2
     assert "10,20" in outputs["get_attachment_text"]["content"]
+    assert outputs["save_attachment"]["saved"] is True
+    assert Path(outputs["save_attachment"]["saved_path"]).is_file()
+    assert outputs["save_message_pdf"]["saved"] is True
+    assert Path(outputs["save_message_pdf"]["saved_path"]).is_file()
     assert outputs["create_draft"]["from"] == "alias@example.com"
     assert outputs["create_draft"]["sent"] is False
     assert outputs["update_draft"]["updated"] is True
@@ -401,7 +439,7 @@ def test_all_12_tools_forward_operations_and_record_redacted_0600_audit_entries_
         assert stat.S_IMODE(settings.audit_log_path.stat().st_mode) == 0o600
 
     records = _read_audit_entries(settings.audit_log_path)
-    assert len(records) == 12
+    assert len(records) == 14
     assert [entry["tool"] for entry in records] == [
         "list_folders",
         "search_messages",
@@ -409,6 +447,8 @@ def test_all_12_tools_forward_operations_and_record_redacted_0600_audit_entries_
         "get_thread",
         "list_attachments",
         "get_attachment_text",
+        "save_attachment",
+        "save_message_pdf",
         "create_draft",
         "update_draft",
         "delete_draft",
@@ -447,6 +487,16 @@ def test_all_12_tools_record_error_audit_entries_with_redacted_body_on_failure(
         (
             "get_attachment_text",
             {"uid": "999", "attachment_index": 0, "folder": "INBOX"},
+            "BRIDGE_ERROR",
+        ),
+        (
+            "save_attachment",
+            {"uid": "999", "attachment_index": 0, "folder": "INBOX"},
+            "BRIDGE_ERROR",
+        ),
+        (
+            "save_message_pdf",
+            {"uid": "999", "folder": "INBOX"},
             "BRIDGE_ERROR",
         ),
         (
@@ -505,8 +555,8 @@ def test_all_12_tools_record_error_audit_entries_with_redacted_body_on_failure(
     assert failing_update_body not in raw_audit
 
     records = _read_audit_entries(settings.audit_log_path)
-    assert len(records) == 12
-    assert {entry["tool"] for entry in records} == ALL_12_TOOLS
+    assert len(records) == 14
+    assert {entry["tool"] for entry in records} == ALL_14_TOOLS
     assert all(entry["status"] == "error" for entry in records)
     expected_codes = {name: code for name, _payload, code in failure_calls}
     expected_codes["list_folders"] = "BRIDGE_UNREACHABLE"

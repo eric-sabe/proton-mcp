@@ -100,6 +100,36 @@ def _state_dir() -> Path:
     return resolve_state_directory(os.environ.get("PROTON_MCP_STATE_DIR"), _default_state_dir())
 
 
+def _quarantine_dir_from_env() -> Path | None:
+    """Optional startup-only absolute quarantine directory override."""
+    raw = os.environ.get("PROTON_MCP_QUARANTINE_DIR")
+    if raw is None or raw == "":
+        return None
+    if not raw.strip():
+        raise ConfigurationError(
+            "PROTON_MCP_QUARANTINE_DIR must be an absolute path",
+            code="CONFIG_INVALID",
+        )
+    candidate = Path(raw).expanduser()
+    if not candidate.is_absolute():
+        raise ConfigurationError(
+            "PROTON_MCP_QUARANTINE_DIR must be an absolute path",
+            code="CONFIG_INVALID",
+        )
+    if candidate.is_symlink():
+        raise ConfigurationError(
+            "PROTON_MCP_QUARANTINE_DIR must not be a symbolic link",
+            code="CONFIG_INVALID",
+        )
+    resolved = candidate.resolve()
+    if resolved == Path(resolved.anchor) or resolved == Path.home().resolve():
+        raise ConfigurationError(
+            "PROTON_MCP_QUARANTINE_DIR must be a dedicated subdirectory",
+            code="CONFIG_INVALID",
+        )
+    return resolved
+
+
 @dataclass(frozen=True, slots=True)
 class Settings:
     bridge_user: str
@@ -112,6 +142,7 @@ class Settings:
     upload_ttl_seconds: int
     max_body_chars: int
     read_only: bool = False
+    quarantine_override: Path | None = None
     config_source: ConfigSource = "environment"
     config_path: Path | None = None
 
@@ -128,6 +159,14 @@ class Settings:
     @property
     def uploads_dir(self) -> Path:
         return self.state_dir / "uploads"
+
+    @property
+    def quarantine_dir(self) -> Path:
+        return (
+            self.quarantine_override
+            if self.quarantine_override is not None
+            else (self.state_dir / "quarantine")
+        )
 
     @property
     def pinned_cert_path(self) -> Path:
@@ -168,6 +207,7 @@ class Settings:
             upload_ttl_seconds=_positive_int("PROTON_MCP_UPLOAD_TTL_SECONDS", 1800, 86400),
             max_body_chars=_positive_int("PROTON_MCP_MAX_BODY_CHARS", 100_000, 500_000),
             read_only=_read_only_from_env(),
+            quarantine_override=_quarantine_dir_from_env(),
         )
         if create_directories:
             settings.ensure_directories()
@@ -191,6 +231,14 @@ class Settings:
             )
         limits = {name: default for name, (default, _) in LIMIT_BOUNDS.items()}
         limits.update(stored.limits)
+        quarantine_override: Path | None = None
+        if stored.quarantine_dir is not None:
+            if stored.quarantine_dir.is_symlink():
+                raise ConfigurationError(
+                    "[paths].quarantine_dir must not be a symbolic link",
+                    code="CONFIG_INVALID",
+                )
+            quarantine_override = stored.quarantine_dir.resolve()
         settings = cls(
             bridge_user=stored.bridge_user,
             sender_addresses=senders,
@@ -202,6 +250,7 @@ class Settings:
             upload_ttl_seconds=limits["upload_ttl_seconds"],
             max_body_chars=limits["max_body_chars"],
             read_only=stored.read_only,
+            quarantine_override=quarantine_override,
             config_source="file",
             config_path=path,
         )
@@ -223,7 +272,7 @@ class Settings:
     def ensure_directories(self) -> None:
         """Create the state directories, private to this account on either platform."""
         platform = services()
-        for directory in (self.state_dir, self.uploads_dir):
+        for directory in (self.state_dir, self.uploads_dir, self.quarantine_dir):
             platform.ensure_private_directory(directory)
 
 

@@ -26,9 +26,9 @@ The server enforces hard technical boundaries around a local Proton Mail Bridge 
 | Loopback-only network target | `BRIDGE_HOST` is fixed to `127.0.0.1`; `PROTON_BRIDGE_HOST` aborts startup; the official `mcp==2.3.0` SDK emits zero update checks or startup network traffic |
 | Pinned Bridge STARTTLS | `TLSv1.2+` with `ssl.CERT_REQUIRED` and SHA-256 DER verification against `0600` `bridge_cert.pem` prior to `LOGIN` |
 | OS Keychain-only secret storage | macOS Keychain, Windows Credential Manager, or Linux Secret Service required; `PROTON_BRIDGE_PASSWORD` and `PROTON_BRIDGE_PASS` abort startup |
-| Outbound and deletion safety | Zero `smtplib` or send tools; zero `EXPUNGE` or `\Deleted` paths; `BODY.PEEK` on all reads; `--read-only` omits all 6 write tools at registration |
+| Outbound and deletion safety | Zero `smtplib` or send tools; zero `EXPUNGE` or `\Deleted` paths; `BODY.PEEK` on all reads; `--read-only` omits all 8 write and quarantine-export tools at registration |
 | Untrusted content isolation | HTML and hidden-element stripping, invisible/bidi/tag Unicode removal, explicit `[TRUNCATED: ...]` markers, and 128-bit nonce `<UNTRUSTED_THIRD_PARTY_DATA>` blocks |
-| Private local state and audit log | `0700` state directory, `0600` files with `O_NOFOLLOW` (or Windows protected DACL and reparse-point refusal), and redacted `audit.jsonl` records |
+| Private local state, PDF quarantine, and audit log | `0700` state and fixed quarantine directories, `0600` files with `O_NOFOLLOW` (or Windows protected DACL and reparse-point refusal), PDF-only byte-zero/trailer validation, inert pure-Python email-to-PDF receipt rendering, and redacted `audit.jsonl` records |
 
 A report demonstrating a bypass of any boundary above (such as non-loopback network egress, authentication before TLS pin verification, secret exposure in logs or errors, path traversal or symlink following, breakout from `<UNTRUSTED_THIRD_PARTY_DATA>` opening tags, write-tool invocation under `--read-only`, or irreversible message deletion) is an in-scope security vulnerability.
 

@@ -99,6 +99,7 @@ def _no_inherited_aliases(monkeypatch):
         "PROTON_BRIDGE_PASSWORD",
         "PROTON_BRIDGE_PASS",
         "PROTON_MCP_READ_ONLY",
+        "PROTON_MCP_QUARANTINE_DIR",
     ):
         monkeypatch.delenv(variable, raising=False)
 

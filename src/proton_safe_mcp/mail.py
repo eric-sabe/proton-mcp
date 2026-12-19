@@ -16,13 +16,20 @@ from email.header import decode_header, make_header
 from email.message import EmailMessage, Message
 from email.parser import BytesParser
 from email.utils import make_msgid, parsedate_to_datetime
+from pathlib import Path
 from typing import Any
 
 from .addresses import validate_address
 from .config import Settings
 from .errors import BridgeError, ProtonMCPError
 from .message_ids import build_references, parse_message_ids, validate_message_id
-from .received_attachments import ReceivedAttachmentTextExtractor
+from .pdf_render import MAX_RENDERED_PDF_PAGES, render_email_receipt_pdf
+from .platform_services import PrivacyError, services
+from .received_attachments import (
+    ReceivedAttachmentTextExtractor,
+    is_pdf_attachment,
+    validate_pdf_bytes,
+)
 from .sanitize import (
     html_to_plain_text,
     parse_authentication_results,
@@ -68,6 +75,16 @@ _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _LIST_ENTRY_RE = re.compile(r' (?:"[^"]*"|NIL) (?:"((?:[^"\\]|\\.)*)"|([^ ]+))$')
 _RFC822_SIZE_RE = re.compile(r"RFC822\.SIZE\s+(\d+)", re.IGNORECASE)
 _FLAGS_RE = re.compile(r"FLAGS\s*\(([^)]*)\)", re.IGNORECASE)
+_WINDOWS_RESERVED_STEMS = frozenset(
+    {
+        "con",
+        "prn",
+        "aux",
+        "nul",
+        *(f"com{index}" for index in range(1, 10)),
+        *(f"lpt{index}" for index in range(1, 10)),
+    }
+)
 
 SslContextBuilder = Callable[[], tuple[ssl.SSLContext, Callable[[Any], None] | None]]
 
@@ -124,6 +141,40 @@ def _clean_filename(raw_name: str | None) -> str:
         return "unnamed"
     cleaned = _clean_header(raw_name)
     return cleaned or "unnamed"
+
+
+def _quarantine_stem(raw_name: str | None, *, default: str = "attachment") -> str:
+    cleaned = _clean_filename(raw_name) if raw_name else ""
+    leaf = cleaned.replace("\\", "/").split("/")[-1]
+    if leaf.lower().endswith(".pdf"):
+        leaf = leaf[:-4]
+    safe = re.sub(r"[^A-Za-z0-9_-]+", "_", leaf)
+    safe = re.sub(r"_+", "_", safe).strip("_-")[:64].rstrip("_-")
+    if not safe or safe.lower() in _WINDOWS_RESERVED_STEMS:
+        return default
+    return safe
+
+
+def _write_quarantine_pdf(
+    quarantine_dir: Path,
+    stem: str,
+    pdf_bytes: bytes,
+) -> tuple[Path, str, str]:
+    sha256_hex = hashlib.sha256(pdf_bytes).hexdigest()
+    quarantine_filename = f"{stem}-{sha256_hex[:12]}.pdf"
+    platform = services()
+    try:
+        platform.ensure_private_directory(quarantine_dir)
+        destination = quarantine_dir / quarantine_filename
+        if destination.parent != quarantine_dir:
+            raise BridgeError("Invalid quarantine destination", code="QUARANTINE_WRITE_FAILED")
+        platform.write_private_file(destination, pdf_bytes)
+    except PrivacyError as exc:
+        raise BridgeError(
+            "Quarantine directory is not private or writable",
+            code="QUARANTINE_PERMISSIONS",
+        ) from exc
+    return destination, quarantine_filename, sha256_hex
 
 
 def _safe_folder(folder: str) -> str:
@@ -568,7 +619,8 @@ class ProtonBridgeClient:
             summary_text = "\n".join(
                 f"[{item['attachment_index']}] {item['filename']} "
                 f"({item['content_type']}, {item['size_bytes']} bytes, "
-                f"text_extractable={item['text_extractable']})"
+                f"text_extractable={item['text_extractable']}, "
+                f"pdf_exportable={item['pdf_exportable']})"
                 for item in items
             )
         else:
@@ -656,6 +708,151 @@ class ProtonBridgeClient:
             "truncated": truncated,
             "original_chars": orig_chars,
             "content": wrapped,
+        }
+
+    def save_attachment(
+        self,
+        uid: str,
+        folder: str = "INBOX",
+        attachment_index: int = 0,
+        max_bytes: int | None = None,
+    ) -> dict[str, Any]:
+        """Verify and write one received PDF attachment to the fixed private quarantine folder."""
+        _require_uid(uid)
+        _safe_folder(folder)
+        _require_range("attachment_index", attachment_index, 0, 99)
+        configured_cap = self.settings.max_received_attachment_bytes
+        if max_bytes is not None:
+            _require_range("max_bytes", max_bytes, 1, configured_cap)
+        effective_cap = configured_cap if max_bytes is None else max_bytes
+
+        with self.connection() as client:
+            self._select(client, folder)
+            message, _flags = self._fetch_message_and_flags(client, uid)
+
+        parts = self._attachment_parts(message)
+        if attachment_index >= len(parts):
+            raise BridgeError("Attachment index not found", code="ATTACHMENT_NOT_FOUND")
+        part = parts[attachment_index]
+        raw_filename = _clean_filename(part.get_filename())[:180]
+        content_type = part.get_content_type()
+        if not is_pdf_attachment(content_type, raw_filename):
+            raise BridgeError(
+                "save_attachment exports PDF attachments only",
+                code="ATTACHMENT_TYPE_FORBIDDEN",
+            )
+        payload = part.get_payload(decode=True)
+        if not isinstance(payload, bytes) or not payload:
+            raise BridgeError("Attachment has no readable payload", code="ATTACHMENT_EMPTY")
+        if len(payload) > effective_cap:
+            raise BridgeError(
+                "Received PDF attachment exceeds export size limit",
+                code="ATTACHMENT_TOO_LARGE",
+            )
+
+        pdf_info = validate_pdf_bytes(payload)
+        stem = _quarantine_stem(raw_filename, default=f"attachment_{uid}_{attachment_index}")
+        destination, quarantine_filename, sha256_hex = _write_quarantine_pdf(
+            self.settings.quarantine_dir,
+            stem,
+            payload,
+        )
+        wrapped = wrap_untrusted_content(
+            f"Original filename: {raw_filename}",
+            kind="QUARANTINED_ATTACHMENT",
+            metadata={"uid": uid, "folder": folder, "sha256": sha256_hex},
+        )
+        return {
+            "saved": True,
+            "uid": uid,
+            "folder": folder,
+            "attachment_index": attachment_index,
+            "original_filename": raw_filename,
+            "quarantine_filename": quarantine_filename,
+            "saved_path": str(destination),
+            "content_type": "application/pdf",
+            "size_bytes": len(payload),
+            "sha256": sha256_hex,
+            "encrypted": pdf_info["encrypted"],
+            "page_count": pdf_info["page_count"],
+            "untrusted_content": wrapped,
+        }
+
+    def save_message_pdf(
+        self,
+        uid: str,
+        folder: str = "INBOX",
+        max_chars: int = 50_000,
+        max_pages: int = MAX_RENDERED_PDF_PAGES,
+    ) -> dict[str, Any]:
+        """Render one sanitized email into an inert PDF receipt in the fixed quarantine folder."""
+        _require_uid(uid)
+        _safe_folder(folder)
+        _require_range("max_chars", max_chars, 500, 100_000)
+        _require_range("max_pages", max_pages, 1, MAX_RENDERED_PDF_PAGES)
+
+        with self.connection() as client:
+            self._select(client, folder)
+            message, _flags = self._fetch_message_and_flags(client, uid)
+
+        from_hdr = _clean_header(message.get("From"))
+        to_hdr = _clean_header(message.get("To"))
+        cc_hdr = _clean_header(message.get("Cc"))
+        reply_to_hdr = _clean_header(message.get("Reply-To"))
+        subject_hdr = _clean_header(message.get("Subject"))
+        date_hdr = _clean_header(_header_text(message, "Date"))
+        message_id = _threadable_message_id(message)
+        auth = parse_authentication_results(message)
+
+        body = self._body_as_text(message)
+        bounded_body, char_truncated, orig_chars = truncate_text(body, max_chars)
+        pdf_bytes, page_count, page_truncated = render_email_receipt_pdf(
+            uid=uid,
+            folder=folder,
+            subject=subject_hdr,
+            from_address=from_hdr,
+            to_address=to_hdr,
+            cc_address=cc_hdr,
+            reply_to_address=reply_to_hdr,
+            date=date_hdr,
+            message_id=message_id,
+            authentication=auth,
+            body_text=bounded_body,
+            max_pages=max_pages,
+        )
+        if len(pdf_bytes) > self.settings.max_received_attachment_bytes:
+            raise BridgeError(
+                "Rendered message PDF exceeds export size limit",
+                code="ATTACHMENT_TOO_LARGE",
+            )
+
+        subject_stem = (
+            _quarantine_stem(subject_hdr, default="receipt")[:48].rstrip("_-") or "receipt"
+        )
+        stem = f"message_{uid}_{subject_stem}"
+        destination, quarantine_filename, sha256_hex = _write_quarantine_pdf(
+            self.settings.quarantine_dir,
+            stem,
+            pdf_bytes,
+        )
+        wrapped = wrap_untrusted_content(
+            f"From: {from_hdr}\nSubject: {subject_hdr}\nDate: {date_hdr}",
+            kind="QUARANTINED_MESSAGE_PDF",
+            metadata={"uid": uid, "folder": folder, "sha256": sha256_hex},
+        )
+        return {
+            "saved": True,
+            "uid": uid,
+            "folder": folder,
+            "quarantine_filename": quarantine_filename,
+            "saved_path": str(destination),
+            "content_type": "application/pdf",
+            "size_bytes": len(pdf_bytes),
+            "sha256": sha256_hex,
+            "page_count": page_count,
+            "truncated": char_truncated or page_truncated,
+            "original_chars": orig_chars,
+            "untrusted_content": wrapped,
         }
 
     def create_draft(
@@ -1164,16 +1361,18 @@ class ProtonBridgeClient:
             payload = part.get_payload(decode=True)
             if not isinstance(payload, bytes):
                 payload = b""
+            filename = _clean_filename(part.get_filename())
+            content_type = part.get_content_type()
             items.append(
                 {
                     "attachment_index": attachment_index,
-                    "filename": _clean_filename(part.get_filename()),
-                    "content_type": part.get_content_type(),
+                    "filename": filename,
+                    "content_type": content_type,
                     "size_bytes": len(payload),
                     "text_extractable": (
-                        part.get_content_type()
-                        in ReceivedAttachmentTextExtractor.supported_content_types
+                        content_type in ReceivedAttachmentTextExtractor.supported_content_types
                     ),
+                    "pdf_exportable": is_pdf_attachment(content_type, filename),
                 }
             )
         return items

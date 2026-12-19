@@ -654,6 +654,7 @@ def test_get_message_truncates_wraps_with_nonce_and_extracts_auth(settings, html
             "content_type": "application/octet-stream",
             "size_bytes": 23,
             "text_extractable": False,
+            "pdf_exportable": False,
         }
     ]
 
@@ -800,6 +801,7 @@ def test_list_attachments_returns_sanitized_metadata_without_raw_bytes(settings)
             "content_type": "application/pdf",
             "size_bytes": 21,
             "text_extractable": True,
+            "pdf_exportable": True,
         }
     ]
     assert 'kind="ATTACHMENT_LIST"' in result["untrusted_content"]

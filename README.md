@@ -1,6 +1,6 @@
 # Proton Safe MCP
 
-`proton-safe-mcp` is a hardened local [Model Context Protocol](https://modelcontextprotocol.io) server built on the official `mcp==2.3.0` Python SDK (`mcp.server.mcpserver.MCPServer`) that connects MCP clients over STDIO to [Proton Mail Bridge](https://proton.me/mail/bridge) on `127.0.0.1`. This repository (`eric-sabe/proton-mcp`) forks [`fbossiere/proton-safe-mcp`](https://github.com/fbossiere/proton-safe-mcp) (`v2.4.2`) by Francois Bossiere under the MIT License, strips the desktop GUI and installer layers, adds macOS Keychain support and `0600` Bridge TLS certificate pinning, enforces prompt-injection sanitization with 128-bit nonce delimiters, and narrows the server to 12 audited IMAP tools.
+`proton-safe-mcp` is a hardened local [Model Context Protocol](https://modelcontextprotocol.io) server built on the official `mcp==2.3.0` Python SDK (`mcp.server.mcpserver.MCPServer`) that connects MCP clients over STDIO to [Proton Mail Bridge](https://proton.me/mail/bridge) on `127.0.0.1`. This repository (`eric-sabe/proton-mcp`) forks [`fbossiere/proton-safe-mcp`](https://github.com/fbossiere/proton-safe-mcp) (`v2.4.2`) by Francois Bossiere under the MIT License, strips the desktop GUI and installer layers, adds macOS Keychain support and `0600` Bridge TLS certificate pinning, enforces prompt-injection sanitization with 128-bit nonce delimiters, and narrows the server to 14 audited IMAP and PDF-quarantine tools.
 
 The server contains no SMTP client and no send tool. Drafts saved through MCP stay in Proton Mail until you inspect the recipients and body and press Send yourself. Starting the server with `serve --read-only` omits every write tool at registration time so an unattended triage session can only read and search mail.
 
@@ -119,12 +119,13 @@ The server reads configuration either from environment variables (default) or ex
 | `PROTON_BRIDGE_ALIASES` | empty | Optional comma-separated additional `From` addresses (up to 24) |
 | `PROTON_MCP_READ_ONLY` | `false` | Register only the 6 read tools when set to `true`, `1`, or `yes` |
 | `PROTON_MCP_STATE_DIR` | platform state path | Optional absolute path override for `bridge_cert.pem` and `audit.jsonl` |
-| `PROTON_MCP_MAX_RECEIVED_ATTACHMENT_BYTES` | `10485760` | Received attachment extraction ceiling in bytes (10 MiB default, 25 MiB max) |
+| `PROTON_MCP_QUARANTINE_DIR` | `<state_dir>/quarantine` | Optional startup-only absolute `0700` directory for `save_attachment` and `save_message_pdf` PDF exports |
+| `PROTON_MCP_MAX_RECEIVED_ATTACHMENT_BYTES` | `10485760` | Received attachment extraction and PDF export ceiling in bytes (10 MiB default, 25 MiB max) |
 | `PROTON_MCP_MAX_BODY_CHARS` | `100000` | Outgoing draft body character limit (500,000 max) |
 
 ## MCP tool surface
 
-The server exposes 12 MCP tools across read and mailbox-write operations. When `--read-only` (or `PROTON_MCP_READ_ONLY=true`) is active, `MCPServer` registers only the first six tools below, so the six write tools are absent from `tools/list` and cannot be invoked.
+The server exposes 14 MCP tools across read, PDF-quarantine export, and mailbox-write operations. When `--read-only` (or `PROTON_MCP_READ_ONLY=true`) is active, `MCPServer` registers only the first six tools below, so all eight host-write and mailbox-write tools are absent from `tools/list` and cannot be invoked.
 
 | Tool | Registered in `--read-only` | Behavior |
 | --- | --- | --- |
@@ -132,8 +133,10 @@ The server exposes 12 MCP tools across read and mailbox-write operations. When `
 | `search_messages` | Yes | Searches one folder via `BODY.PEEK` using validated text, sender, recipient, subject, date (`YYYY-MM-DD`), unread, and starred filters (up to 100 matches), returning `total_matches` and truncation markers. |
 | `get_message` | Yes | Fetches one message by digits-only `uid` via `BODY.PEEK` after verifying `RFC822.SIZE`, strips HTML and hidden elements to plain text, parses `Authentication-Results`, and wraps content in nonce tags. |
 | `get_thread` | Yes | Reconstructs a conversation chronologically across the target folder, `INBOX`, and `Sent` by `Message-ID`, `In-Reply-To`, and `References` via `BODY.PEEK` under per-message and total character caps. |
-| `list_attachments` | Yes | Returns attachment index, sanitized filename, MIME type, byte size, and `text_extractable` metadata via `BODY.PEEK` without exposing raw bytes. |
+| `list_attachments` | Yes | Returns attachment index, sanitized filename, MIME type, byte size, `text_extractable`, and `pdf_exportable` metadata via `BODY.PEEK` without exposing raw bytes. |
 | `get_attachment_text` | Yes | Extracts bounded text in memory from received PDF (up to 50 pages, unencrypted), TXT, or CSV attachments under the byte cap and wraps sanitized output in nonce tags. |
+| `save_attachment` | No | Verifies byte-zero `%PDF-` header and PDF trailer structure under the byte cap and writes one received PDF attachment as `0600` `<stem>-<sha256[:12]>.pdf` inside the fixed `0700` quarantine folder, returning `saved_path` and `sha256`. |
+| `save_message_pdf` | No | Renders one received email (sanitized headers and HTML-stripped plain-text body, zero remote fetches, zero scripts or actions) into a `0600` multi-page PDF receipt inside the fixed `0700` quarantine folder, returning `saved_path`, `page_count`, and `sha256`. |
 | `create_draft` | No | Validates sender allowlist and up to 25 bare recipient addresses against CRLF injection, generates an escaped HTML alternative, and appends an unsent `\Draft` message to `Drafts`. |
 | `update_draft` | No | Matches an existing draft in `Drafts` by `Message-ID`, preserves existing attachments on native Proton drafts, saves and verifies the replacement in `Drafts`, and moves the superseded draft to `Trash`. |
 | `delete_draft` | No | Verifies an exact `Message-ID` match inside `Drafts` (refusing non-draft folders) and moves that draft to `Trash` via `UID MOVE`. |
@@ -149,7 +152,7 @@ Connecting an LLM agent to a personal mailbox places untrusted external input ne
 
 ### Protected assets
 
-The server protects four assets: the local Bridge IMAP credential stored in the OS Keychain, the decrypted mail and attachment corpus accessible through Bridge, mailbox integrity (preventing silent outbound sends or irreversible `EXPUNGE` deletions), and the host filesystem (no tool accepts a local file path or writes received attachment bytes to disk). The server never requests or holds your primary Proton account password, two-factor secret, recovery phrase, or OpenPGP private key.
+The server protects four assets: the local Bridge IMAP credential stored in the OS Keychain, the decrypted mail and attachment corpus accessible through Bridge, mailbox integrity (preventing silent outbound sends or irreversible `EXPUNGE` deletions), and the host filesystem (no tool accepts a caller-supplied file path; PDF exports write exclusively as `0600` files inside the fixed `0700` quarantine directory and never open or execute files). The server never requests or holds your primary Proton account password, two-factor secret, recovery phrase, or OpenPGP private key.
 
 ### Trust boundaries
 
@@ -168,8 +171,8 @@ Every email subject, sender header, folder listing, attachment filename, message
 - Invisible Unicode stripping (`strip_untrusted_text`): all untrusted strings strip ASCII control characters, zero-width and directional marks (`U+200B` through `U+200F`, `U+FEFF`, `U+00AD`, `U+180E`, `U+2060` through `U+2064`), bidirectional overrides and isolates (`U+202A` through `U+202E`, `U+2066` through `U+2069`), Unicode line and paragraph separators (`U+2028`, `U+2029`), and the Unicode Tags block (`U+E0000` through `U+E007F`) used for invisible ASCII smuggling.
 - Nonce-delimited data blocks (`wrap_untrusted_content`): untrusted mail output is wrapped inside `<UNTRUSTED_THIRD_PARTY_DATA kind="..." nonce="...">` and a matching closing tag using a fresh 128-bit cryptographic hex nonce per call. Metadata attributes escape `&`, `<`, `>`, `"`, and `'` and collapse line breaks so a crafted header or filename cannot break out of the opening delimiter tag.
 - Explicit truncation and fetch bounds: before fetching a full RFC 822 message via `BODY.PEEK[]`, the client checks `RFC822.SIZE` against the raw fetch ceiling so oversized messages cannot exhaust memory. Truncated message bodies, thread views, search match lists, and PDF page extractions include inline `[TRUNCATED: ...]` markers alongside structured boolean flags.
-- Bounded attachment inspection: `list_attachments` returns metadata only. `get_attachment_text` parses only unencrypted PDF (capped at 50 pages), TXT, and CSV attachments in memory within `PROTON_MCP_MAX_RECEIVED_ATTACHMENT_BYTES` (10 MiB default, 25 MiB hard cap), never writing files to disk or executing content.
-- Registration-time `--read-only` mode: starting with `serve --read-only` omits all six write tools from the `MCPServer` instance.
+- Bounded attachment inspection and PDF quarantine export: `list_attachments` returns metadata only. `get_attachment_text` parses only unencrypted PDF (capped at 50 pages), TXT, and CSV attachments in memory within `PROTON_MCP_MAX_RECEIVED_ATTACHMENT_BYTES` (10 MiB default, 25 MiB hard cap). When write tools are enabled, `save_attachment` exports verified PDF attachments (requiring byte-zero `%PDF-` magic and valid PDF trailer structure) and `save_message_pdf` renders sanitized email receipts via a pure-Python PDF 1.4 generator with zero external fetches, writing `0600` `<stem>-<sha256[:12]>.pdf` files inside the fixed `0700` quarantine directory without executing or opening them.
+- Registration-time `--read-only` mode: starting with `serve --read-only` omits all eight host-write and mailbox-write tools from the `MCPServer` instance.
 - Redacted append-only audit log: every tool invocation appends one JSON line (`O_APPEND | O_NOFOLLOW`, mode `0600`) to `audit.jsonl` inside the private state directory, recording the UTC ISO-8601 timestamp, tool name, outcome (`ok` or `error_code`), and call arguments with `body_text` and secret-bearing fields redacted to character counts (`{"redacted": true, "chars": N}`).
 
 ### Out-of-scope threats

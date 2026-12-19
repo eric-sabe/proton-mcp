@@ -55,6 +55,7 @@ class StoredConfiguration:
     aliases: tuple[str, ...] = ()
     read_only: bool = False
     state_dir: Path | None = None
+    quarantine_dir: Path | None = None
     limits: dict[str, int] = field(default_factory=dict)
 
     def with_limits(self, **values: int) -> StoredConfiguration:
@@ -96,18 +97,30 @@ def _parse_limits(table: dict[str, Any]) -> dict[str, int]:
     return limits
 
 
-def _parse_paths(table: dict[str, Any]) -> Path | None:
-    _require_no_extra_keys(table, {"state_dir"}, "[paths]")
-    raw = table.get("state_dir")
+def _parse_directory_entry(table: dict[str, Any], key: str) -> Path | None:
+    raw = table.get(key)
     if raw is None:
         return None
     if not isinstance(raw, str) or not raw.strip():
-        raise _fail("[paths].state_dir must be a non-empty string", "CONFIG_INVALID")
+        raise _fail(f"[paths].{key} must be a non-empty string", "CONFIG_INVALID")
     candidate = Path(raw).expanduser()
     if not candidate.is_absolute():
-        raise _fail("[paths].state_dir must be an absolute path", "CONFIG_INVALID")
-    # Validated as a path only. Attachments are never walked or moved to check it.
+        raise _fail(f"[paths].{key} must be an absolute path", "CONFIG_INVALID")
     return candidate
+
+
+def _parse_paths(table: dict[str, Any]) -> tuple[Path | None, Path | None]:
+    _require_no_extra_keys(table, {"state_dir", "quarantine_dir"}, "[paths]")
+    state_dir = _parse_directory_entry(table, "state_dir")
+    quarantine_dir = _parse_directory_entry(table, "quarantine_dir")
+    if quarantine_dir is not None and (
+        quarantine_dir == Path(quarantine_dir.anchor) or quarantine_dir == Path.home()
+    ):
+        raise _fail(
+            "[paths].quarantine_dir must be a dedicated subdirectory",
+            "CONFIG_INVALID",
+        )
+    return state_dir, quarantine_dir
 
 
 def _parse_bridge(table: dict[str, Any]) -> tuple[str, int, tuple[str, ...], bool]:
@@ -181,12 +194,14 @@ def parse(text: str) -> StoredConfiguration:
         raise _fail("[bridge] is required", "CONFIG_INVALID")
     user, port, aliases, read_only = _parse_bridge(bridge)
 
+    state_dir, quarantine_dir = _parse_paths(document.get("paths", {}))
     return StoredConfiguration(
         bridge_user=user,
         imap_port=port,
         aliases=aliases,
         read_only=read_only,
-        state_dir=_parse_paths(document.get("paths", {})),
+        state_dir=state_dir,
+        quarantine_dir=quarantine_dir,
         limits=_parse_limits(document.get("limits", {})),
     )
 
@@ -247,8 +262,12 @@ def render(configuration: StoredConfiguration) -> str:
     if configuration.limits:
         lines += ["", "[limits]"]
         lines += [f"{key} = {configuration.limits[key]}" for key in sorted(configuration.limits)]
-    if configuration.state_dir is not None:
-        lines += ["", "[paths]", f"state_dir = {_toml_string(str(configuration.state_dir))}"]
+    if configuration.state_dir is not None or configuration.quarantine_dir is not None:
+        lines += ["", "[paths]"]
+        if configuration.state_dir is not None:
+            lines.append(f"state_dir = {_toml_string(str(configuration.state_dir))}")
+        if configuration.quarantine_dir is not None:
+            lines.append(f"quarantine_dir = {_toml_string(str(configuration.quarantine_dir))}")
     return "\n".join(lines) + "\n"
 
 

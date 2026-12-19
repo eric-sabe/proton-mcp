@@ -30,7 +30,7 @@ Upstream supported Linux Secret Service and Windows Credential Manager, rejected
 
 ## MCP tool surface and `--read-only` registration
 
-Upstream registered 14 MCP tools (eight read tools, four outgoing attachment-staging tools, and two draft tools). The fork replaces that surface with 12 IMAP tools on `MCPServer` and adds registration-time read-only isolation (`serve --read-only`, `PROTON_MCP_READ_ONLY`, and `[bridge].read_only` in `config.toml`), omitting all six write tools from `MCPServer` registration when enabled.
+Upstream registered 14 MCP tools (eight read tools, four outgoing attachment-staging tools, and two draft tools). The fork replaces that surface with 14 audited IMAP and PDF-quarantine tools on `MCPServer` (six read tools and eight write tools) and adds registration-time read-only isolation (`serve --read-only`, `PROTON_MCP_READ_ONLY`, and `[bridge].read_only` in `config.toml`), omitting all eight write and quarantine-export tools from `MCPServer` registration when enabled.
 
 | Upstream `v2.4.2` tool | Hardened fork tool | Change summary |
 | --- | --- | --- |
@@ -40,6 +40,8 @@ Upstream registered 14 MCP tools (eight read tools, four outgoing attachment-sta
 | (none) | `get_thread` | Added; reconstructs threads chronologically across the target folder, `INBOX`, and `Sent` via `Message-ID`, `In-Reply-To`, and `References` using `BODY.PEEK` under message and character caps. |
 | (inline metadata in `read_message`) | `list_attachments` | Added; returns sanitized attachment metadata via `BODY.PEEK` without raw bytes. |
 | `extract_attachment_text` | `get_attachment_text` | Renamed; keeps size-capped in-memory PDF/TXT/CSV extraction and adds invisible-Unicode stripping, page/char truncation markers, and 128-bit nonce wrapping. |
+| (none) | `save_attachment` | Added; exports one verified PDF attachment (byte-zero `%PDF-` magic and `PdfReader` trailer validation under the byte cap) as `0600` `<stem>-<sha256[:12]>.pdf` inside the fixed `0700` quarantine folder (`<state_dir>/quarantine` or startup `PROTON_MCP_QUARANTINE_DIR`), returning `saved_path` and `sha256`. |
+| (none) | `save_message_pdf` | Added; renders one sanitized email envelope and HTML-stripped plain-text body into an inert multi-page PDF 1.4 receipt (`src/proton_safe_mcp/pdf_render.py`, zero remote fetches, zero scripts or actions) inside the fixed `0700` quarantine folder, returning `saved_path`, `page_count`, and `sha256`. |
 | `mailbox_status`, `list_sender_addresses`, `get_reply_context` | (removed) | Dropped standalone status, alias-inspection, and pre-quoted reply tools (`doctor` handles health checks; `get_message` and `get_thread` supply message headers). |
 | `begin_attachment_upload`, `upload_attachment_chunk`, `finish_attachment_upload`, `discard_attachment` | (removed) | Removed local-disk outgoing attachment staging tools. |
 | `create_confirmed_draft` | `create_draft` | Renamed; drops outgoing `attachment_tokens` while keeping sender allowlist validation, CRLF rejection, escaped HTML alternatives, and `allow_unthreaded_reply` checks. |
