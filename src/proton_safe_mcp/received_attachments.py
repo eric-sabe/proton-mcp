@@ -9,15 +9,15 @@ from typing import Any
 from pypdf import PdfReader
 
 from .errors import BridgeError
+from .sanitize import strip_untrusted_text
 
 _PDF_MIME = "application/pdf"
 _TEXT_MIME_TYPES = {"text/plain", "text/csv"}
 
 
 def _clean_text(value: str) -> str:
-    value = value.replace("\x00", "")
-    value = re.sub(r"[\x01-\x08\x0b\x0c\x0e-\x1f\x7f]", "", value)
-    return re.sub(r"\n{3,}", "\n\n", value).strip()
+    cleaned = strip_untrusted_text(value)
+    return re.sub(r"\n{3,}", "\n\n", cleaned).strip()
 
 
 class ReceivedAttachmentTextExtractor:

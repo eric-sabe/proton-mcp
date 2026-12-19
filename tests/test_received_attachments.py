@@ -10,8 +10,9 @@ from proton_safe_mcp.received_attachments import ReceivedAttachmentTextExtractor
 
 
 def test_plain_text_is_sanitized_and_bounded():
+    smuggled = "first\x00\u200b\u202e\U000e0041 line\r\n\r\n\r\nsecond line".encode()
     result = ReceivedAttachmentTextExtractor().extract(
-        data=b"first\x00 line\n\n\nsecond line",
+        data=smuggled,
         content_type="text/plain",
         charset="utf-8",
         max_chars=13,
