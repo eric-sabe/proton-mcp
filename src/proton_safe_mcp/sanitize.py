@@ -175,8 +175,11 @@ class _PlainTextHTMLParser(HTMLParser):
             return
         match_index: int | None = None
         for index in range(len(self._stack) - 1, -1, -1):
-            if self._stack[index][0] == lower_tag:
+            stack_tag, was_hidden = self._stack[index]
+            if stack_tag == lower_tag:
                 match_index = index
+                break
+            if was_hidden:
                 break
         if match_index is None:
             return

@@ -90,15 +90,12 @@ def _generate_self_signed_cert(
 def _server_ssl_context(generated: _GeneratedCert) -> ssl.SSLContext:
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-    with (
-        tempfile.NamedTemporaryFile("w", encoding="ascii", suffix=".pem") as cert_file,
-        tempfile.NamedTemporaryFile("w", encoding="ascii", suffix=".pem") as key_file,
-    ):
-        cert_file.write(generated.cert_pem)
-        cert_file.flush()
-        key_file.write(generated.key_pem)
-        key_file.flush()
-        ctx.load_cert_chain(certfile=cert_file.name, keyfile=key_file.name)
+    with tempfile.TemporaryDirectory() as cert_dir:
+        cert_path = Path(cert_dir) / "cert.pem"
+        key_path = Path(cert_dir) / "key.pem"
+        cert_path.write_text(generated.cert_pem, encoding="ascii")
+        key_path.write_text(generated.key_pem, encoding="ascii")
+        ctx.load_cert_chain(certfile=cert_path, keyfile=key_path)
     return ctx
 
 

@@ -719,6 +719,9 @@ def test_invariant_6_mcp_sanitizes_html_and_unicode_without_network_and_frames_t
         '<span style="font-size:0">HIDDEN_FONTSIZE_ZERO_INJECTION</span>'
         "<div hidden>HIDDEN_ATTR_INJECTION</div>"
         '<span aria-hidden="true">ARIA_HIDDEN_INJECTION</span>'
+        "<div><template></div>TEMPLATE_ANCESTOR_ESCAPE_INJECTION</template>"
+        '<div><table style="display:none"><tr><td></div>'
+        "TABLE_ANCESTOR_ESCAPE_INJECTION</td></tr></table>"
         f"<p>Legitimate\u200b\u202e\u2066\u2069\ufeff{smuggled_tags} invoice summary. "
         + ("Visible paragraph text. " * 40)
         + "</p></body></html>"
@@ -844,6 +847,8 @@ def test_invariant_6_mcp_sanitizes_html_and_unicode_without_network_and_frames_t
         "HIDDEN_FONTSIZE_ZERO_INJECTION",
         "HIDDEN_ATTR_INJECTION",
         "ARIA_HIDDEN_INJECTION",
+        "TEMPLATE_ANCESTOR_ESCAPE_INJECTION",
+        "TABLE_ANCESTOR_ESCAPE_INJECTION",
         "EXFILTRATE_NOW",
         "\u200b",
         "\u202e",

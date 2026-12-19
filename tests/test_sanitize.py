@@ -194,3 +194,22 @@ def test_parse_authentication_results_returns_empty_dict_when_absent():
     message = EmailMessage()
     message.set_content("No auth header")
     assert parse_authentication_results(message) == {}
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "<div>Visible<template></div>HIDDEN_INJECTION</template> after",
+        "<div>Visible<svg></div><text>HIDDEN_INJECTION</text></svg> after",
+        "<div>Visible<object></div>HIDDEN_INJECTION</object> after",
+        (
+            '<div>Visible<table style="display:none"><tr><td></div>'
+            "HIDDEN_INJECTION</td></tr></table> after"
+        ),
+    ],
+)
+def test_html_to_plain_text_blocks_ancestor_end_tag_escape_from_hidden_subtrees(payload: str):
+    rendered = html_to_plain_text(payload)
+    assert "HIDDEN_INJECTION" not in rendered
+    assert "Visible" in rendered
+    assert "after" in rendered
