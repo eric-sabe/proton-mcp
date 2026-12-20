@@ -1,4 +1,4 @@
-"""Bounded text extraction for selected received attachments."""
+"""Bounded text extraction and PDF structure verification for received attachments."""
 
 from __future__ import annotations
 
@@ -9,15 +9,46 @@ from typing import Any
 from pypdf import PdfReader
 
 from .errors import BridgeError
+from .sanitize import strip_untrusted_text
 
 _PDF_MIME = "application/pdf"
+_OCTET_STREAM_MIME = "application/octet-stream"
 _TEXT_MIME_TYPES = {"text/plain", "text/csv"}
 
 
+def is_pdf_attachment(content_type: str, filename: str | None = None) -> bool:
+    """Return True when MIME metadata declares a PDF attachment."""
+    normalized_type = content_type.strip().lower()
+    if normalized_type == _PDF_MIME:
+        return True
+    if normalized_type == _OCTET_STREAM_MIME and filename is not None:
+        return filename.strip().lower().endswith(".pdf")
+    return False
+
+
+def validate_pdf_bytes(data: bytes) -> dict[str, Any]:
+    """Verify byte-zero PDF magic and trailer structure without executing any object."""
+    if not data.startswith(b"%PDF-"):
+        raise BridgeError("Attachment is not a valid PDF document", code="ATTACHMENT_INVALID_PDF")
+    try:
+        reader = PdfReader(io.BytesIO(data), strict=False)
+        encrypted = bool(reader.is_encrypted)
+        if encrypted:
+            return {"encrypted": True, "page_count": None}
+        page_count = len(reader.pages)
+    except Exception as exc:
+        raise BridgeError(
+            "Attachment is not a valid PDF document",
+            code="ATTACHMENT_INVALID_PDF",
+        ) from exc
+    if page_count < 1:
+        raise BridgeError("PDF attachment contains no pages", code="ATTACHMENT_INVALID_PDF")
+    return {"encrypted": False, "page_count": page_count}
+
+
 def _clean_text(value: str) -> str:
-    value = value.replace("\x00", "")
-    value = re.sub(r"[\x01-\x08\x0b\x0c\x0e-\x1f\x7f]", "", value)
-    return re.sub(r"\n{3,}", "\n\n", value).strip()
+    cleaned = strip_untrusted_text(value)
+    return re.sub(r"\n{3,}", "\n\n", cleaned).strip()
 
 
 class ReceivedAttachmentTextExtractor:

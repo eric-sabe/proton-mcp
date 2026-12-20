@@ -3,20 +3,8 @@ from __future__ import annotations
 import pytest
 
 from proton_safe_mcp.addresses import validate_address
-from proton_safe_mcp.attachments import Attachment
 from proton_safe_mcp.drafts import resolve_sender, validate_draft
 from proton_safe_mcp.errors import DraftError
-
-
-def _attachment(upload_id: str, *, size_bytes: int = 10) -> Attachment:
-    return Attachment(
-        upload_id=upload_id,
-        filename="brief.pdf",
-        content_type="application/pdf",
-        size_bytes=size_bytes,
-        sha256="b" * 64,
-        data=b"",
-    )
 
 
 def _validate(settings, **overrides):
@@ -27,8 +15,6 @@ def _validate(settings, **overrides):
         "bcc": [],
         "subject": "A safe draft",
         "body_text": "Hello",
-        "attachment_tokens": [],
-        "attachments": [],
     }
     kwargs.update(overrides)
     return validate_draft(settings, **kwargs)
@@ -61,6 +47,18 @@ def test_at_least_one_recipient_is_required(settings):
         _validate(settings, to=[])
 
 
+def test_empty_recipient_and_body_are_allowed_only_when_preserving_native_drafts(settings):
+    draft = _validate(
+        settings,
+        to=[],
+        body_text="",
+        preserve_empty_to=True,
+        preserve_empty_body=True,
+    )
+    assert draft.to == ()
+    assert draft.body_text == ""
+
+
 def test_total_recipient_count_is_bounded(settings):
     with pytest.raises(DraftError, match="at most 25 recipients"):
         _validate(
@@ -73,38 +71,6 @@ def test_total_recipient_count_is_bounded(settings):
 def test_body_length_is_bounded(settings):
     with pytest.raises(DraftError, match="body_text must contain"):
         _validate(settings, body_text="x" * (settings.max_body_chars + 1))
-
-
-def test_token_resolution_mismatch_is_rejected(settings):
-    with pytest.raises(DraftError, match="token resolution mismatch"):
-        _validate(settings, attachment_tokens=["token"], attachments=[])
-
-
-def test_attachment_count_is_bounded(settings):
-    with pytest.raises(DraftError, match="at most 10 attachments"):
-        _validate(
-            settings,
-            attachment_tokens=[f"token{index}" for index in range(11)],
-            attachments=[_attachment(f"{index:032d}") for index in range(11)],
-        )
-
-
-def test_duplicate_attachments_are_rejected(settings):
-    with pytest.raises(DraftError, match="Duplicate attachments"):
-        _validate(
-            settings,
-            attachment_tokens=["token-a", "token-b"],
-            attachments=[_attachment("a" * 32), _attachment("a" * 32)],
-        )
-
-
-def test_combined_attachment_size_is_bounded(settings):
-    with pytest.raises(DraftError, match="Combined attachment size"):
-        _validate(
-            settings,
-            attachment_tokens=["token"],
-            attachments=[_attachment("a" * 32, size_bytes=settings.max_attachment_bytes + 1)],
-        )
 
 
 def test_sender_defaults_to_the_primary_address(settings):
@@ -182,7 +148,7 @@ def test_a_reply_target_keeps_an_explicit_folder(settings):
 
 
 def test_replying_derives_no_recipient_or_subject_from_the_parent(settings):
-    # Threading is all a reply target contributes: everything else stays a confirmed input.
+    # Threading is all a reply target contributes: everything else stays an explicit input.
     draft = _validate(
         settings,
         reply_to_uid="42",

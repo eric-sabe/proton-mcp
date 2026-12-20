@@ -53,7 +53,9 @@ class StoredConfiguration:
     bridge_user: str
     imap_port: int = 1143
     aliases: tuple[str, ...] = ()
+    read_only: bool = False
     state_dir: Path | None = None
+    quarantine_dir: Path | None = None
     limits: dict[str, int] = field(default_factory=dict)
 
     def with_limits(self, **values: int) -> StoredConfiguration:
@@ -95,22 +97,34 @@ def _parse_limits(table: dict[str, Any]) -> dict[str, int]:
     return limits
 
 
-def _parse_paths(table: dict[str, Any]) -> Path | None:
-    _require_no_extra_keys(table, {"state_dir"}, "[paths]")
-    raw = table.get("state_dir")
+def _parse_directory_entry(table: dict[str, Any], key: str) -> Path | None:
+    raw = table.get(key)
     if raw is None:
         return None
     if not isinstance(raw, str) or not raw.strip():
-        raise _fail("[paths].state_dir must be a non-empty string", "CONFIG_INVALID")
+        raise _fail(f"[paths].{key} must be a non-empty string", "CONFIG_INVALID")
     candidate = Path(raw).expanduser()
     if not candidate.is_absolute():
-        raise _fail("[paths].state_dir must be an absolute path", "CONFIG_INVALID")
-    # Validated as a path only. Attachments are never walked or moved to check it.
+        raise _fail(f"[paths].{key} must be an absolute path", "CONFIG_INVALID")
     return candidate
 
 
-def _parse_bridge(table: dict[str, Any]) -> tuple[str, int, tuple[str, ...]]:
-    _require_no_extra_keys(table, {"user", "imap_port", "aliases"}, "[bridge]")
+def _parse_paths(table: dict[str, Any]) -> tuple[Path | None, Path | None]:
+    _require_no_extra_keys(table, {"state_dir", "quarantine_dir"}, "[paths]")
+    state_dir = _parse_directory_entry(table, "state_dir")
+    quarantine_dir = _parse_directory_entry(table, "quarantine_dir")
+    if quarantine_dir is not None and (
+        quarantine_dir == Path(quarantine_dir.anchor) or quarantine_dir == Path.home()
+    ):
+        raise _fail(
+            "[paths].quarantine_dir must be a dedicated subdirectory",
+            "CONFIG_INVALID",
+        )
+    return state_dir, quarantine_dir
+
+
+def _parse_bridge(table: dict[str, Any]) -> tuple[str, int, tuple[str, ...], bool]:
+    _require_no_extra_keys(table, {"user", "imap_port", "aliases", "read_only"}, "[bridge]")
     raw_user = table.get("user")
     if not isinstance(raw_user, str) or not raw_user.strip():
         raise _fail("[bridge].user is required", "CONFIG_INVALID")
@@ -143,7 +157,11 @@ def _parse_bridge(table: dict[str, Any]) -> tuple[str, int, tuple[str, ...]]:
             continue
         seen.add(address.casefold())
         aliases.append(address)
-    return user, port, tuple(aliases)
+
+    raw_read_only = table.get("read_only", False)
+    if not isinstance(raw_read_only, bool):
+        raise _fail("[bridge].read_only must be a boolean", "CONFIG_INVALID")
+    return user, port, tuple(aliases), raw_read_only
 
 
 def parse(text: str) -> StoredConfiguration:
@@ -174,13 +192,16 @@ def parse(text: str) -> StoredConfiguration:
     bridge = document.get("bridge")
     if not isinstance(bridge, dict):
         raise _fail("[bridge] is required", "CONFIG_INVALID")
-    user, port, aliases = _parse_bridge(bridge)
+    user, port, aliases, read_only = _parse_bridge(bridge)
 
+    state_dir, quarantine_dir = _parse_paths(document.get("paths", {}))
     return StoredConfiguration(
         bridge_user=user,
         imap_port=port,
         aliases=aliases,
-        state_dir=_parse_paths(document.get("paths", {})),
+        read_only=read_only,
+        state_dir=state_dir,
+        quarantine_dir=quarantine_dir,
         limits=_parse_limits(document.get("limits", {})),
     )
 
@@ -236,11 +257,17 @@ def render(configuration: StoredConfiguration) -> str:
         f"imap_port = {configuration.imap_port}",
         f"aliases = [{aliases}]",
     ]
+    if configuration.read_only:
+        lines.append("read_only = true")
     if configuration.limits:
         lines += ["", "[limits]"]
         lines += [f"{key} = {configuration.limits[key]}" for key in sorted(configuration.limits)]
-    if configuration.state_dir is not None:
-        lines += ["", "[paths]", f"state_dir = {_toml_string(str(configuration.state_dir))}"]
+    if configuration.state_dir is not None or configuration.quarantine_dir is not None:
+        lines += ["", "[paths]"]
+        if configuration.state_dir is not None:
+            lines.append(f"state_dir = {_toml_string(str(configuration.state_dir))}")
+        if configuration.quarantine_dir is not None:
+            lines.append(f"quarantine_dir = {_toml_string(str(configuration.quarantine_dir))}")
     return "\n".join(lines) + "\n"
 
 

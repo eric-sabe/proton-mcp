@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sys
+import types
 from typing import ClassVar
 
 import keyring
@@ -149,15 +151,16 @@ def test_deleting_an_absent_credential_reports_false_rather_than_failing(fake_ke
     assert fake_keyring.store == {}
 
 
-def test_the_secret_service_backend_ships_with_this_installation():
+def test_the_approved_backend_ships_with_this_installation():
     """A packaged build that lost the dynamic backend must be detectable."""
-    assert secrets_module.secret_service_backend_available() is True
+    assert secrets_module.approved_backend_available() is True
 
 
 @pytest.mark.posix_only
-def test_a_missing_secret_service_module_is_detected(monkeypatch):
+def test_a_missing_secret_service_module_is_detected_on_linux(monkeypatch):
     import builtins
 
+    monkeypatch.setattr(sys, "platform", "linux")
     real_import = builtins.__import__
 
     def refuse(name, *args, **kwargs):
@@ -171,12 +174,51 @@ def test_a_missing_secret_service_module_is_detected(monkeypatch):
 
 
 @pytest.mark.posix_only
-def test_a_too_old_secretstorage_is_refused(monkeypatch):
-    import secretstorage
-
-    monkeypatch.setattr(secretstorage, "__version_tuple__", (3, 1), raising=False)
+def test_a_too_old_secretstorage_is_refused_on_linux(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "linux")
+    fake_secret_service = types.ModuleType("keyring.backends.SecretService")
+    fake_secretstorage = types.ModuleType("secretstorage")
+    fake_secretstorage.__version_tuple__ = (3, 1)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "keyring.backends.SecretService", fake_secret_service)
+    monkeypatch.setattr(keyring.backends, "SecretService", fake_secret_service, raising=False)
+    monkeypatch.setitem(sys.modules, "secretstorage", fake_secretstorage)
 
     assert secrets_module.secret_service_backend_available() is False
+
+
+@pytest.mark.posix_only
+def test_macos_keychain_backend_availability_and_policy(monkeypatch):
+    from proton_safe_mcp.platform_services.posix import PosixServices
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    assert PosixServices().approved_keyring_modules == frozenset({"keyring.backends.macOS"})
+
+    fake_macos = types.ModuleType("keyring.backends.macOS")
+    fake_macos.missing_deps = False  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "keyring.backends.macOS", fake_macos)
+    monkeypatch.setattr(keyring.backends, "macOS", fake_macos, raising=False)
+    assert secrets_module.approved_backend_available() is True
+
+    fake_macos.missing_deps = True  # type: ignore[attr-defined]
+    assert secrets_module.approved_backend_available() is False
+
+
+@pytest.mark.posix_only
+def test_a_missing_macos_keychain_module_is_detected(monkeypatch):
+    import builtins
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.delitem(sys.modules, "keyring.backends.macOS", raising=False)
+    real_import = builtins.__import__
+
+    def refuse(name, *args, **kwargs):
+        if name == "keyring.backends.macOS":
+            raise ImportError(name)
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", refuse)
+
+    assert secrets_module.approved_backend_available() is False
 
 
 def test_require_managed_keyring_returns_the_status_when_it_is_usable(fake_keyring):

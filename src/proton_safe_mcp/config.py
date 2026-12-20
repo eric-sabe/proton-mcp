@@ -1,12 +1,11 @@
-"""Configuration with a deliberately small, loopback-only attack surface.
+"""Configuration with a small, loopback-only attack surface.
 
 Two sources exist and never mix:
 
-* ``Settings.from_env`` — the historic mode. Unchanged, environment driven, and it never
-  looks for the managed configuration file.
-* ``Settings.from_config_file`` — the managed mode used by the desktop assistant. The file
-  is the only source of settings and the OS keyring the only source of the credential; no
-  ``PROTON_*`` variable is consulted.
+* ``Settings.from_env``: environment-driven configuration that never looks for a managed
+  configuration file.
+* ``Settings.from_config_file``: TOML configuration where the file is the only source of
+  settings and the OS keychain is the only source of the credential.
 """
 
 from __future__ import annotations
@@ -14,7 +13,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Final, Literal
 
 from . import configuration_store
 from .addresses import validate_address
@@ -22,9 +21,39 @@ from .configuration_store import LIMIT_BOUNDS, StoredConfiguration
 from .errors import ConfigurationError
 from .platform_services import resolve_state_directory, services
 
+BRIDGE_HOST: Final[str] = "127.0.0.1"
 MAX_SENDER_ADDRESSES = 25
 
 ConfigSource = Literal["environment", "file"]
+
+
+def _reject_forbidden_environment() -> None:
+    if "PROTON_BRIDGE_HOST" in os.environ:
+        raise ConfigurationError(
+            "PROTON_BRIDGE_HOST is not supported; Bridge host is fixed to 127.0.0.1",
+            code="HOST_OVERRIDE_FORBIDDEN",
+        )
+    if "PROTON_BRIDGE_PASSWORD" in os.environ or "PROTON_BRIDGE_PASS" in os.environ:
+        raise ConfigurationError(
+            "Bridge password environment variables are forbidden; store the credential in the OS "
+            "keychain with `proton-safe-mcp setup`",
+            code="ENV_SECRET_FORBIDDEN",
+        )
+
+
+def _read_only_from_env() -> bool:
+    raw = os.environ.get("PROTON_MCP_READ_ONLY", "")
+    if raw == "":
+        return False
+    normalized = raw.strip().lower()
+    if normalized in {"1", "true", "yes"}:
+        return True
+    if normalized in {"0", "false", "no"}:
+        return False
+    raise ConfigurationError(
+        "PROTON_MCP_READ_ONLY must be true, false, yes, no, 1, or 0",
+        code="CONFIG_INVALID",
+    )
 
 
 def _positive_int(name: str, default: int, maximum: int) -> int:
@@ -71,11 +100,40 @@ def _state_dir() -> Path:
     return resolve_state_directory(os.environ.get("PROTON_MCP_STATE_DIR"), _default_state_dir())
 
 
+def _quarantine_dir_from_env() -> Path | None:
+    """Optional startup-only absolute quarantine directory override."""
+    raw = os.environ.get("PROTON_MCP_QUARANTINE_DIR")
+    if raw is None or raw == "":
+        return None
+    if not raw.strip():
+        raise ConfigurationError(
+            "PROTON_MCP_QUARANTINE_DIR must be an absolute path",
+            code="CONFIG_INVALID",
+        )
+    candidate = Path(raw).expanduser()
+    if not candidate.is_absolute():
+        raise ConfigurationError(
+            "PROTON_MCP_QUARANTINE_DIR must be an absolute path",
+            code="CONFIG_INVALID",
+        )
+    if candidate.is_symlink():
+        raise ConfigurationError(
+            "PROTON_MCP_QUARANTINE_DIR must not be a symbolic link",
+            code="CONFIG_INVALID",
+        )
+    resolved = candidate.resolve()
+    if resolved == Path(resolved.anchor) or resolved == Path.home().resolve():
+        raise ConfigurationError(
+            "PROTON_MCP_QUARANTINE_DIR must be a dedicated subdirectory",
+            code="CONFIG_INVALID",
+        )
+    return resolved
+
+
 @dataclass(frozen=True, slots=True)
 class Settings:
     bridge_user: str
     sender_addresses: tuple[str, ...]
-    bridge_host: str
     imap_port: int
     state_dir: Path
     max_attachment_bytes: int
@@ -83,8 +141,15 @@ class Settings:
     max_chunk_bytes: int
     upload_ttl_seconds: int
     max_body_chars: int
+    read_only: bool = False
+    quarantine_override: Path | None = None
     config_source: ConfigSource = "environment"
     config_path: Path | None = None
+
+    @property
+    def bridge_host(self) -> str:
+        """Loopback address where Proton Mail Bridge listens."""
+        return BRIDGE_HOST
 
     @property
     def default_sender(self) -> str:
@@ -96,16 +161,29 @@ class Settings:
         return self.state_dir / "uploads"
 
     @property
-    def allow_environment_secret(self) -> bool:
-        """Whether ``PROTON_BRIDGE_PASSWORD`` may stand in for the keyring.
+    def quarantine_dir(self) -> Path:
+        return (
+            self.quarantine_override
+            if self.quarantine_override is not None
+            else (self.state_dir / "quarantine")
+        )
 
-        Only the historic mode keeps that fallback. A managed setup that could read the
-        credential from the environment would defeat the point of storing it in the keyring.
-        """
-        return self.config_source == "environment"
+    @property
+    def pinned_cert_path(self) -> Path:
+        return self.state_dir / "bridge_cert.pem"
+
+    @property
+    def audit_log_path(self) -> Path:
+        return self.state_dir / "audit.jsonl"
+
+    @property
+    def allow_environment_secret(self) -> bool:
+        """Environment secrets are forbidden across every configuration source."""
+        return False
 
     @classmethod
     def from_env(cls, *, create_directories: bool = True) -> Settings:
+        _reject_forbidden_environment()
         user = os.environ.get("PROTON_BRIDGE_USER", "").strip()
         if not user:
             raise ConfigurationError("PROTON_BRIDGE_USER is required")
@@ -115,8 +193,6 @@ class Settings:
             bridge_user=user,
             # Allowlist fixed at startup: no MCP input can introduce a new From address.
             sender_addresses=_sender_aliases(user),
-            # Not configurable by design: disabling TLS verification is only safe on loopback.
-            bridge_host="127.0.0.1",
             imap_port=_positive_int("PROTON_IMAP_PORT", 1143, 65535),
             state_dir=_state_dir(),
             max_attachment_bytes=_positive_int(
@@ -130,6 +206,8 @@ class Settings:
             max_chunk_bytes=_positive_int("PROTON_MCP_MAX_CHUNK_BYTES", 384 * 1024, 1024 * 1024),
             upload_ttl_seconds=_positive_int("PROTON_MCP_UPLOAD_TTL_SECONDS", 1800, 86400),
             max_body_chars=_positive_int("PROTON_MCP_MAX_BODY_CHARS", 100_000, 500_000),
+            read_only=_read_only_from_env(),
+            quarantine_override=_quarantine_dir_from_env(),
         )
         if create_directories:
             settings.ensure_directories()
@@ -143,7 +221,8 @@ class Settings:
         path: Path | None = None,
         create_directories: bool = True,
     ) -> Settings:
-        """Build settings from a parsed managed configuration, ignoring the environment."""
+        """Build settings from a parsed managed configuration, while rejecting forbidden exports."""
+        _reject_forbidden_environment()
         senders = (stored.bridge_user, *stored.aliases)
         if len(senders) > MAX_SENDER_ADDRESSES:
             raise ConfigurationError(
@@ -152,10 +231,17 @@ class Settings:
             )
         limits = {name: default for name, (default, _) in LIMIT_BOUNDS.items()}
         limits.update(stored.limits)
+        quarantine_override: Path | None = None
+        if stored.quarantine_dir is not None:
+            if stored.quarantine_dir.is_symlink():
+                raise ConfigurationError(
+                    "[paths].quarantine_dir must not be a symbolic link",
+                    code="CONFIG_INVALID",
+                )
+            quarantine_override = stored.quarantine_dir.resolve()
         settings = cls(
             bridge_user=stored.bridge_user,
             sender_addresses=senders,
-            bridge_host="127.0.0.1",
             imap_port=stored.imap_port,
             state_dir=(stored.state_dir or _default_state_dir()).resolve(),
             max_attachment_bytes=limits["max_attachment_bytes"],
@@ -163,6 +249,8 @@ class Settings:
             max_chunk_bytes=limits["max_chunk_bytes"],
             upload_ttl_seconds=limits["upload_ttl_seconds"],
             max_body_chars=limits["max_body_chars"],
+            read_only=stored.read_only,
+            quarantine_override=quarantine_override,
             config_source="file",
             config_path=path,
         )
@@ -172,7 +260,8 @@ class Settings:
 
     @classmethod
     def from_config_file(cls, path: Path, *, create_directories: bool = True) -> Settings:
-        """Load the managed configuration. No environment value can override it."""
+        """Load the managed configuration, failing closed on forbidden environment variables."""
+        _reject_forbidden_environment()
         resolved = Path(path)
         return cls.from_stored(
             configuration_store.read(resolved),
@@ -183,7 +272,7 @@ class Settings:
     def ensure_directories(self) -> None:
         """Create the state directories, private to this account on either platform."""
         platform = services()
-        for directory in (self.state_dir, self.uploads_dir):
+        for directory in (self.state_dir, self.uploads_dir, self.quarantine_dir):
             platform.ensure_private_directory(directory)
 
 
@@ -191,18 +280,13 @@ _startup_settings: Settings | None = None
 
 
 def set_startup_settings(settings: Settings | None) -> None:
-    """Pin the settings the tool surface must build itself against.
-
-    ``server`` binds its tools at import time, so ``serve --config`` resolves the managed
-    configuration first and pins it here. Left unset, the server keeps its historic
-    behaviour of reading the environment.
-    """
+    """Pin the settings the tool surface must build itself against."""
     global _startup_settings
     _startup_settings = settings
 
 
 def startup_settings() -> Settings:
-    """Return the pinned settings, or the historic environment-driven ones."""
+    """Return the pinned settings, or resolve them from the environment."""
     if _startup_settings is not None:
         return _startup_settings
     return Settings.from_env()

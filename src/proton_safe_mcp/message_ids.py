@@ -55,8 +55,8 @@ def build_references(parent_references: tuple[str, ...], parent_message_id: str)
 
     RFC 5322 section 3.6.4 defines it as the parent's References followed by the parent's
     own Message-ID. Both the entry count and the rendered length are bounded, and trimming
-    drops from just after the thread root so that the root and the parent — the two entries
-    a mail client actually needs to place the reply — are the last to go. That pair always
+    drops from just after the thread root so that the root and the parent (the two entries
+    a mail client needs to place the reply) are the last to go. That pair always
     fits, because two Message-IDs cannot exceed ``MAX_REFERENCES_CHARS`` between them.
     """
     chain = [item for item in parent_references if item != parent_message_id]

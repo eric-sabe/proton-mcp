@@ -10,6 +10,10 @@ build/
 site/
 *.egg-info/
 .env
+/vendor-audit/
+*.pem
+*.crt
+*.key
 
 # Account-specific ChatGPT app mappings must stay local.
 .app.json

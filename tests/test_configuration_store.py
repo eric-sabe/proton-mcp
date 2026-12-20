@@ -33,7 +33,21 @@ def test_a_valid_file_round_trips_through_render_and_read(
     assert loaded.bridge_user == "person@example.com"
     assert loaded.imap_port == 1144
     assert loaded.aliases == ("billing@example.com",)
+    assert loaded.read_only is False
     assert loaded.limits == {}
+
+
+def test_read_only_flag_round_trips_in_stored_configuration(
+    write_managed_config, managed_config_path
+):
+    from proton_safe_mcp.config import Settings
+
+    write_managed_config(managed_config_path, user="person@example.com", read_only=True)
+    loaded = store.read(managed_config_path)
+    assert loaded.read_only is True
+
+    settings = Settings.from_config_file(managed_config_path, create_directories=False)
+    assert settings.read_only is True
 
 
 @pytest.mark.posix_only
@@ -137,6 +151,8 @@ def test_a_future_schema_version_is_refused_without_rewriting(managed_config_pat
         "schema_version = 1\n[bridge]\nuser = 'p@example.com'\n[paths]\nstate_dir = 'rel'\n",
         "schema_version = 1\n[bridge]\nuser = 'p@example.com'\nhost = '1.2.3.4'\n",
         "schema_version = 1\n[bridge]\nuser = 'p@example.com'\npassword = 'secret'\n",
+        "schema_version = 1\n[bridge]\nuser = 'p@example.com'\nread_only = 'yes'\n",
+        "schema_version = 1\n[bridge]\nuser = 'p@example.com'\nread_only = 1\n",
         "schema_version = 1\n[bridge]\nimap_port = 1143\n",
         "not toml at all {{{",
     ],
