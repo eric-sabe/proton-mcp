@@ -33,9 +33,9 @@ from proton_safe_mcp.mail import ProtonBridgeClient
 from proton_safe_mcp.platform_services import services
 from proton_safe_mcp.server import READ_TOOL_NAMES, WRITE_TOOL_NAMES, create_server
 
-ALL_14_TOOLS = frozenset(READ_TOOL_NAMES + WRITE_TOOL_NAMES)
-READ_6_TOOLS = frozenset(READ_TOOL_NAMES)
-WRITE_8_TOOLS = frozenset(WRITE_TOOL_NAMES)
+ALL_18_TOOLS = frozenset(READ_TOOL_NAMES + WRITE_TOOL_NAMES)
+READ_8_TOOLS = frozenset(READ_TOOL_NAMES)
+WRITE_10_TOOLS = frozenset(WRITE_TOOL_NAMES)
 
 
 @pytest.fixture(autouse=True)
@@ -129,7 +129,7 @@ def test_importing_server_module_requires_no_environment_variables(monkeypatch):
     assert callable(reloaded.run)
 
 
-def test_default_server_exposes_exact_14_strict_tools_without_send_or_path(settings):
+def test_default_server_exposes_exact_18_strict_tools_without_send_or_path(settings):
     srv = create_server(settings)
 
     async def _inspect():
@@ -138,8 +138,8 @@ def test_default_server_exposes_exact_14_strict_tools_without_send_or_path(setti
 
     tools = asyncio.run(_inspect())
     by_name = {tool.name: tool for tool in tools}
-    assert set(by_name) == ALL_14_TOOLS
-    assert len(tools) == 14
+    assert set(by_name) == ALL_18_TOOLS
+    assert len(tools) == 18
 
     for name, tool in by_name.items():
         assert "send" not in name.lower()
@@ -151,11 +151,21 @@ def test_default_server_exposes_exact_14_strict_tools_without_send_or_path(setti
             assert "send" not in prop_name.lower()
         assert tool.annotations is not None
         assert tool.annotations.open_world_hint is False
-        if name in READ_6_TOOLS:
+        if name in READ_8_TOOLS:
             assert tool.annotations.read_only_hint is True
             assert tool.annotations.destructive_hint is False
         else:
             assert tool.annotations.read_only_hint is False
+
+    assert by_name["plan_bulk_move"].annotations.read_only_hint is True
+    assert by_name["get_unsubscribe_info"].annotations.read_only_hint is True
+    assert by_name["execute_bulk_move"].annotations.read_only_hint is False
+    assert set(by_name["execute_bulk_move"].input_schema["properties"]) == {
+        "plan_id",
+        "expected_count",
+    }
+    assert "approve" in by_name["execute_bulk_move"].description.lower()
+    assert set(by_name["undo_bulk_move"].input_schema["properties"]) == {"batch_id"}
 
     assert by_name["update_draft"].annotations.destructive_hint is True
     assert by_name["delete_draft"].annotations.destructive_hint is True
@@ -182,6 +192,8 @@ def test_read_only_gate_omits_and_rejects_write_tools_across_all_activation_path
         "update_draft": {"draft_message_id": "<draft@example.com>", "subject": "Blocked"},
         "delete_draft": {"draft_message_id": "<draft@example.com>"},
         "move_message": {"uid": "42", "source_folder": "INBOX", "target_folder": "Archive"},
+        "execute_bulk_move": {"plan_id": "plan_" + ("0" * 32), "expected_count": 1},
+        "undo_bulk_move": {"batch_id": "bm_" + ("0" * 24)},
         "set_flags": {"uid": "42", "read": True},
         "apply_label": {"uid": "42", "label": "Receipts"},
     }
@@ -210,13 +222,13 @@ def test_read_only_gate_omits_and_rejects_write_tools_across_all_activation_path
 
     for srv in (srv_kw, srv_settings, srv_env, srv_cli):
         internal_names = {tool.name for tool in srv._tool_manager.list_tools()}
-        assert internal_names == READ_6_TOOLS
+        assert internal_names == READ_8_TOOLS
 
         async def _verify_surface(target: MCPServer = srv) -> None:
             async with Client(target) as client:
                 listed = {tool.name for tool in (await client.list_tools()).tools}
-                assert listed == READ_6_TOOLS
-                assert listed.isdisjoint(WRITE_8_TOOLS)
+                assert listed == READ_8_TOOLS
+                assert listed.isdisjoint(WRITE_10_TOOLS)
                 for write_tool, payload in write_call_payloads.items():
                     res = await client.call_tool(write_tool, payload)
                     assert res.is_error is True
@@ -225,7 +237,7 @@ def test_read_only_gate_omits_and_rejects_write_tools_across_all_activation_path
         asyncio.run(_verify_surface())
 
 
-def test_extra_arguments_are_rejected_across_all_14_tools(settings, monkeypatch):
+def test_extra_arguments_are_rejected_across_all_18_tools(settings, monkeypatch):
     fake_imap = _seed_imap_store()
     _bind_fake_imap(monkeypatch, fake_imap)
     srv = create_server(settings)
@@ -237,6 +249,8 @@ def test_extra_arguments_are_rejected_across_all_14_tools(settings, monkeypatch)
         "get_thread": {"uid": "42"},
         "list_attachments": {"uid": "42"},
         "get_attachment_text": {"uid": "42", "attachment_index": 0},
+        "plan_bulk_move": {"target_folder": "Archive", "from_addresses": ["alice@example.com"]},
+        "get_unsubscribe_info": {"uid": "42"},
         "save_attachment": {"uid": "42", "attachment_index": 1},
         "save_message_pdf": {"uid": "42"},
         "create_draft": {
@@ -250,10 +264,12 @@ def test_extra_arguments_are_rejected_across_all_14_tools(settings, monkeypatch)
         },
         "delete_draft": {"draft_message_id": "<draft-delete@example.com>"},
         "move_message": {"uid": "42", "source_folder": "INBOX", "target_folder": "Archive"},
+        "execute_bulk_move": {"plan_id": "plan_" + ("0" * 32), "expected_count": 1},
+        "undo_bulk_move": {"batch_id": "bm_" + ("0" * 24)},
         "set_flags": {"uid": "42", "read": True},
         "apply_label": {"uid": "42", "label": "Receipts"},
     }
-    assert set(valid_base_args) == ALL_14_TOOLS
+    assert set(valid_base_args) == ALL_18_TOOLS
 
     async def _reject_extras() -> None:
         async with Client(srv) as client:
@@ -330,6 +346,13 @@ def test_all_12_tools_forward_operations_and_record_redacted_0600_audit_entries_
             assert not r_att_text.is_error
             outputs["get_attachment_text"] = r_att_text.structured_content
 
+            r_unsub = await client.call_tool(
+                "get_unsubscribe_info",
+                {"uid": "42", "folder": "INBOX"},
+            )
+            assert not r_unsub.is_error
+            outputs["get_unsubscribe_info"] = r_unsub.structured_content
+
             r_save_att = await client.call_tool(
                 "save_attachment",
                 {"uid": "42", "attachment_index": 1, "folder": "INBOX"},
@@ -397,6 +420,43 @@ def test_all_12_tools_forward_operations_and_record_redacted_0600_audit_entries_
             assert not r_move.is_error
             outputs["move_message"] = r_move.structured_content
 
+            bulk_msg = EmailMessage()
+            bulk_msg["From"] = "newsletter@example.com"
+            bulk_msg["To"] = "user@example.com"
+            bulk_msg["Subject"] = "Weekly digest"
+            bulk_msg["Date"] = "Wed, 11 Mar 2026 10:00:00 +0000"
+            bulk_msg["Message-ID"] = "<bulk-55@example.com>"
+            bulk_msg.set_content("Digest")
+            fake_imap.mailboxes["INBOX"]["55"] = (bulk_msg.as_bytes(), ())
+
+            r_plan = await client.call_tool(
+                "plan_bulk_move",
+                {
+                    "source_folder": "INBOX",
+                    "target_folder": "Archive",
+                    "from_addresses": ["newsletter@example.com"],
+                },
+            )
+            assert not r_plan.is_error
+            outputs["plan_bulk_move"] = r_plan.structured_content
+
+            r_exec = await client.call_tool(
+                "execute_bulk_move",
+                {
+                    "plan_id": outputs["plan_bulk_move"]["plan_id"],
+                    "expected_count": 1,
+                },
+            )
+            assert not r_exec.is_error
+            outputs["execute_bulk_move"] = r_exec.structured_content
+
+            r_undo = await client.call_tool(
+                "undo_bulk_move",
+                {"batch_id": outputs["execute_bulk_move"]["batch_id"]},
+            )
+            assert not r_undo.is_error
+            outputs["undo_bulk_move"] = r_undo.structured_content
+
         return outputs
 
     # Add append support onto fake_imap for create_draft and update_draft.
@@ -431,6 +491,10 @@ def test_all_12_tools_forward_operations_and_record_redacted_0600_audit_entries_
     assert outputs["set_flags"]["read"] is True
     assert outputs["apply_label"]["label_mailbox"] == "Labels/Receipts"
     assert outputs["move_message"]["moved"] is True
+    assert outputs["get_unsubscribe_info"]["uid"] == "42"
+    assert outputs["plan_bulk_move"]["planned_count"] == 1
+    assert outputs["execute_bulk_move"]["moved"] == 1
+    assert outputs["undo_bulk_move"]["restored"] == 1
 
     raw_audit = settings.audit_log_path.read_text(encoding="utf-8")
     assert redacted_create_body not in raw_audit
@@ -439,7 +503,7 @@ def test_all_12_tools_forward_operations_and_record_redacted_0600_audit_entries_
         assert stat.S_IMODE(settings.audit_log_path.stat().st_mode) == 0o600
 
     records = _read_audit_entries(settings.audit_log_path)
-    assert len(records) == 14
+    assert len(records) == 18
     assert [entry["tool"] for entry in records] == [
         "list_folders",
         "search_messages",
@@ -447,6 +511,7 @@ def test_all_12_tools_forward_operations_and_record_redacted_0600_audit_entries_
         "get_thread",
         "list_attachments",
         "get_attachment_text",
+        "get_unsubscribe_info",
         "save_attachment",
         "save_message_pdf",
         "create_draft",
@@ -455,6 +520,9 @@ def test_all_12_tools_forward_operations_and_record_redacted_0600_audit_entries_
         "set_flags",
         "apply_label",
         "move_message",
+        "plan_bulk_move",
+        "execute_bulk_move",
+        "undo_bulk_move",
     ]
     assert all(entry["status"] == "ok" for entry in records)
     assert all("error_code" not in entry for entry in records)
@@ -487,6 +555,20 @@ def test_all_12_tools_record_error_audit_entries_with_redacted_body_on_failure(
         (
             "get_attachment_text",
             {"uid": "999", "attachment_index": 0, "folder": "INBOX"},
+            "BRIDGE_ERROR",
+        ),
+        (
+            "plan_bulk_move",
+            {
+                "source_folder": "All Mail",
+                "target_folder": "Archive",
+                "from_addresses": ["alice@example.com"],
+            },
+            "BULK_SOURCE_FORBIDDEN",
+        ),
+        (
+            "get_unsubscribe_info",
+            {"uid": "999", "folder": "INBOX"},
             "BRIDGE_ERROR",
         ),
         (
@@ -524,6 +606,16 @@ def test_all_12_tools_record_error_audit_entries_with_redacted_body_on_failure(
             {"uid": "1", "source_folder": "INBOX", "target_folder": "INBOX"},
             "BRIDGE_ERROR",
         ),
+        (
+            "execute_bulk_move",
+            {"plan_id": "plan_" + ("0" * 32), "expected_count": 1},
+            "PLAN_UNKNOWN",
+        ),
+        (
+            "undo_bulk_move",
+            {"batch_id": "bm_" + ("0" * 24)},
+            "BATCH_UNKNOWN",
+        ),
         ("set_flags", {"uid": "1", "folder": "INBOX"}, "BRIDGE_ERROR"),
         ("apply_label", {"uid": "1", "label": "Nonexistent", "folder": "INBOX"}, "BRIDGE_ERROR"),
     ]
@@ -555,8 +647,8 @@ def test_all_12_tools_record_error_audit_entries_with_redacted_body_on_failure(
     assert failing_update_body not in raw_audit
 
     records = _read_audit_entries(settings.audit_log_path)
-    assert len(records) == 14
-    assert {entry["tool"] for entry in records} == ALL_14_TOOLS
+    assert len(records) == 18
+    assert {entry["tool"] for entry in records} == ALL_18_TOOLS
     assert all(entry["status"] == "error" for entry in records)
     expected_codes = {name: code for name, _payload, code in failure_calls}
     expected_codes["list_folders"] = "BRIDGE_UNREACHABLE"

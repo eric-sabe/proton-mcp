@@ -177,6 +177,10 @@ class Settings:
         return self.state_dir / "audit.jsonl"
 
     @property
+    def bulk_undo_log_path(self) -> Path:
+        return self.state_dir / "bulk_moves.jsonl"
+
+    @property
     def allow_environment_secret(self) -> bool:
         """Environment secrets are forbidden across every configuration source."""
         return False

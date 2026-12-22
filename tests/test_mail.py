@@ -107,9 +107,18 @@ class InMemoryIMAP:
         self.store_calls: list[tuple[str, str, str]] = []
         self.next_uid = 100
         self.fail_move = False
+        self.fail_move_on_call: int | None = None
         self.fail_copy = False
         self.fail_store = False
         self.keep_on_move = False
+        self.uidvalidity: dict[str, int] = {}
+        self.internaldates: dict[tuple[str, str], str] = {}
+
+    def response(self, code: str) -> tuple[str, list[bytes | None]]:
+        if code.upper() == "UIDVALIDITY" and self.current_folder is not None:
+            val = self.uidvalidity.get(self.current_folder, 1)
+            return "UIDVALIDITY", [str(val).encode("ascii")]
+        return code, [None]
 
     def list(self) -> tuple[str, list[bytes]]:
         entries = [
@@ -138,32 +147,41 @@ class InMemoryIMAP:
             uid_str, spec = args
             assert "BODY[" not in spec or "BODY.PEEK[" in spec
             self.fetch_calls.append((uid_str, spec))
-            if uid_str not in folder_store:
+            requested_uids = [part.strip() for part in uid_str.split(",") if part.strip()]
+            present_uids = [item for item in requested_uids if item in folder_store]
+            if not present_uids:
                 return "OK", [None]
-            raw, flags = folder_store[uid_str]
-            flags_str = " ".join(flags)
             if spec == "(RFC822.SIZE FLAGS)":
-                return "OK", [
-                    f"{uid_str} (UID {uid_str} RFC822.SIZE {len(raw)} FLAGS ({flags_str}))".encode()
-                ]
-            if spec.startswith("(BODY.PEEK[HEADER.FIELDS"):
-                msg = BytesParser(policy=policy.compat32).parsebytes(raw, headersonly=True)
-                hdr_lines = []
-                for name in ("From", "To", "Cc", "Subject", "Date", "Message-ID", "References"):
-                    val = msg.get(name)
-                    if val is not None:
-                        hdr_lines.append(f"{name}: {val}")
-                hdr_bytes = ("\r\n".join(hdr_lines) + "\r\n\r\n").encode()
-                meta = (
-                    f"{uid_str} (UID {uid_str} FLAGS ({flags_str}) "
-                    f"RFC822.SIZE {len(raw)} BODY[HEADER.FIELDS] {{{len(hdr_bytes)}}}"
-                ).encode()
-                return "OK", [(meta, hdr_bytes), b")"]
+                u = present_uids[0]
+                raw, flags = folder_store[u]
+                flags_str = " ".join(flags)
+                return "OK", [f"{u} (UID {u} RFC822.SIZE {len(raw)} FLAGS ({flags_str}))".encode()]
+            hdr_match = re.search(
+                r"BODY\.PEEK\[HEADER\.FIELDS\s*\(([^)]+)\)\]", spec, re.IGNORECASE
+            )
+            if hdr_match is not None:
+                wanted_fields = {token.upper() for token in hdr_match.group(1).split()}
+                response_items: list[Any] = []
+                for u in present_uids:
+                    raw, flags = folder_store[u]
+                    flags_str = " ".join(flags)
+                    msg = BytesParser(policy=policy.compat32).parsebytes(raw, headersonly=True)
+                    hdr_lines = [f"{k}: {v}" for k, v in msg.items() if k.upper() in wanted_fields]
+                    hdr_bytes = ("\r\n".join(hdr_lines) + "\r\n\r\n").encode()
+                    internaldate = self.internaldates.get((self.current_folder, u))
+                    idate_part = f' INTERNALDATE "{internaldate}"' if internaldate else ""
+                    meta = (
+                        f"{u} (UID {u} FLAGS ({flags_str}){idate_part} "
+                        f"RFC822.SIZE {len(raw)} BODY[HEADER.FIELDS] {{{len(hdr_bytes)}}}"
+                    ).encode()
+                    response_items.extend(((meta, hdr_bytes), b")"))
+                return "OK", response_items
+            u = present_uids[0]
+            raw, flags = folder_store[u]
+            flags_str = " ".join(flags)
             partial_match = re.search(r"BODY\.PEEK\[\]<0\.(\d+)>", spec)
             sliced = raw[: int(partial_match.group(1))] if partial_match else raw
-            meta = (
-                f"{uid_str} (UID {uid_str} FLAGS ({flags_str}) BODY[] {{{len(sliced)}}}"
-            ).encode()
+            meta = (f"{u} (UID {u} FLAGS ({flags_str}) BODY[] {{{len(sliced)}}})").encode()
             return "OK", [(meta, sliced), b")"]
         if command == "MOVE":
             assert self.current_readonly is False
@@ -174,12 +192,21 @@ class InMemoryIMAP:
                 else raw_target
             )
             self.move_calls.append((self.current_folder, uid_str, target))
-            if self.fail_move or uid_str not in folder_store or target not in self.mailboxes:
+            call_number = len(self.move_calls)
+            requested_uids = [part.strip() for part in uid_str.split(",") if part.strip()]
+            if (
+                self.fail_move
+                or self.fail_move_on_call == call_number
+                or target not in self.mailboxes
+                or not requested_uids
+                or any(item not in folder_store for item in requested_uids)
+            ):
                 return "NO", [b"MOVE failed"]
-            entry = folder_store[uid_str] if self.keep_on_move else folder_store.pop(uid_str)
-            new_uid = str(self.next_uid)
-            self.next_uid += 1
-            self.mailboxes[target][new_uid] = entry
+            for item in requested_uids:
+                entry = folder_store[item] if self.keep_on_move else folder_store.pop(item)
+                new_uid = str(self.next_uid)
+                self.next_uid += 1
+                self.mailboxes[target][new_uid] = entry
             return "OK", [b"MOVE completed"]
         if command == "COPY":
             uid_str, raw_target = args
@@ -198,6 +225,7 @@ class InMemoryIMAP:
         if command == "STORE":
             assert self.current_readonly is False
             uid_str, op, flag_spec = args
+            assert "\\deleted" not in flag_spec.lower()
             self.store_calls.append((uid_str, op, flag_spec))
             if self.fail_store or uid_str not in folder_store:
                 return "NO", [b"STORE failed"]
@@ -216,8 +244,48 @@ class InMemoryIMAP:
             return "OK", [f"{uid_str} (FLAGS ({' '.join(flag_list)}))".encode()]
         raise AssertionError(f"Unexpected UID command: {command}")
 
-    @staticmethod
+    @classmethod
+    def _eval_search_expr(
+        cls,
+        msg: Any,
+        raw: bytes,
+        lower_flags: set[str],
+        criteria: tuple[str, ...],
+        idx: int,
+    ) -> tuple[bool, int]:
+        criterion = criteria[idx]
+        if criterion == "ALL":
+            return True, idx + 1
+        if criterion == "UNSEEN":
+            return "\\seen" not in lower_flags, idx + 1
+        if criterion == "FLAGGED":
+            return "\\flagged" in lower_flags, idx + 1
+        if criterion == "NOT":
+            sub_ok, next_idx = cls._eval_search_expr(msg, raw, lower_flags, criteria, idx + 1)
+            return (not sub_ok), next_idx
+        if criterion == "OR":
+            left_ok, mid_idx = cls._eval_search_expr(msg, raw, lower_flags, criteria, idx + 1)
+            right_ok, next_idx = cls._eval_search_expr(msg, raw, lower_flags, criteria, mid_idx)
+            return (left_ok or right_ok), next_idx
+        if criterion == "HEADER":
+            hdr_name = criteria[idx + 1]
+            needle = criteria[idx + 2].strip('"').replace('\\"', '"').replace("\\\\", "\\")
+            values = [str(v) for v in (msg.get_all(hdr_name) or [])]
+            return any(needle.lower() in val.lower() for val in values), idx + 3
+        if criterion in {"FROM", "TO", "SUBJECT"}:
+            needle = criteria[idx + 1].strip('"').replace('\\"', '"').replace("\\\\", "\\")
+            values = [str(v) for v in (msg.get_all(criterion.title()) or [])]
+            return any(needle.lower() in val.lower() for val in values), idx + 2
+        if criterion == "TEXT":
+            needle = criteria[idx + 1].strip('"').replace('\\"', '"').replace("\\\\", "\\")
+            return needle.lower() in raw.decode("utf-8", errors="replace").lower(), idx + 2
+        if criterion in {"SINCE", "BEFORE"}:
+            return True, idx + 2
+        return True, idx + 1
+
+    @classmethod
     def _match_search(
+        cls,
         folder_store: dict[str, tuple[bytes, tuple[str, ...]]],
         criteria: tuple[str, ...],
     ) -> list[str]:
@@ -228,44 +296,10 @@ class InMemoryIMAP:
             idx = 0
             ok = True
             while idx < len(criteria):
-                criterion = criteria[idx]
-                if criterion == "ALL":
-                    idx += 1
-                elif criterion == "UNSEEN":
-                    if "\\seen" in lower_flags:
-                        ok = False
-                        break
-                    idx += 1
-                elif criterion == "FLAGGED":
-                    if "\\flagged" not in lower_flags:
-                        ok = False
-                        break
-                    idx += 1
-                elif criterion == "HEADER":
-                    hdr_name = criteria[idx + 1]
-                    needle = criteria[idx + 2].strip('"').replace('\\"', '"').replace("\\\\", "\\")
-                    val = str(msg.get(hdr_name, ""))
-                    if needle.lower() not in val.lower():
-                        ok = False
-                        break
-                    idx += 3
-                elif criterion in {"FROM", "TO", "SUBJECT"}:
-                    needle = criteria[idx + 1].strip('"').replace('\\"', '"').replace("\\\\", "\\")
-                    val = str(msg.get(criterion.title(), ""))
-                    if needle.lower() not in val.lower():
-                        ok = False
-                        break
-                    idx += 2
-                elif criterion == "TEXT":
-                    needle = criteria[idx + 1].strip('"').replace('\\"', '"').replace("\\\\", "\\")
-                    if needle.lower() not in raw.decode("utf-8", errors="replace").lower():
-                        ok = False
-                        break
-                    idx += 2
-                elif criterion in {"SINCE", "BEFORE"}:
-                    idx += 2
-                else:
-                    idx += 1
+                matched_here, idx = cls._eval_search_expr(msg, raw, lower_flags, criteria, idx)
+                if not matched_here:
+                    ok = False
+                    break
             if ok:
                 results.append(uid_str)
         return results
