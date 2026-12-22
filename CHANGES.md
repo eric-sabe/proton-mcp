@@ -30,12 +30,12 @@ Upstream supported Linux Secret Service and Windows Credential Manager, rejected
 
 ## MCP tool surface and `--read-only` registration
 
-Upstream registered 14 MCP tools (eight read tools, four outgoing attachment-staging tools, and two draft tools). The fork replaces that surface with 14 audited IMAP and PDF-quarantine tools on `MCPServer` (six read tools and eight write tools) and adds registration-time read-only isolation (`serve --read-only`, `PROTON_MCP_READ_ONLY`, and `[bridge].read_only` in `config.toml`), omitting all eight write and quarantine-export tools from `MCPServer` registration when enabled.
+Upstream registered 14 MCP tools (eight read tools, four outgoing attachment-staging tools, and two draft tools). The fork replaces that surface with 18 audited IMAP, bulk-move, and PDF-quarantine tools on `MCPServer` (eight read tools and ten write tools) and adds registration-time read-only isolation (`serve --read-only`, `PROTON_MCP_READ_ONLY`, and `[bridge].read_only` in `config.toml`), omitting all ten write and quarantine-export tools from `MCPServer` registration when enabled.
 
 | Upstream `v2.4.2` tool | Hardened fork tool | Change summary |
 | --- | --- | --- |
 | `list_folders` | `list_folders` | Retained; sanitizes returned folder names with `strip_untrusted_text`. |
-| `list_messages`, `search_messages` | `search_messages` | Unified folder browsing and search with validated `query`, `from_address`, `to_address`, `subject`, `since`, `before`, `unread_only`, `starred_only`, `folder`, and `limit` filters plus `total_matches` truncation markers. |
+| `list_messages`, `search_messages` | `search_messages` | Unified folder browsing and search with validated `query`, `from_address`, `to_address`, `subject`, `since`, `before`, `unread_only`, `starred_only`, `folder`, and `limit` filters, sorting newest first by parsed `Date` header (`INTERNALDATE`, then `UID` fallback) before applying `limit`. |
 | `read_message` | `get_message` | Renamed; enforces pre-fetch `RFC822.SIZE` ceiling, parses `Authentication-Results` (`spf`, `dkim`, `dmarc`), adds inline `[TRUNCATED: ...]` markers, and wraps output in 128-bit nonce tags. |
 | (none) | `get_thread` | Added; reconstructs threads chronologically across the target folder, `INBOX`, and `Sent` via `Message-ID`, `In-Reply-To`, and `References` using `BODY.PEEK` under message and character caps. |
 | (inline metadata in `read_message`) | `list_attachments` | Added; returns sanitized attachment metadata via `BODY.PEEK` without raw bytes. |
@@ -48,6 +48,10 @@ Upstream registered 14 MCP tools (eight read tools, four outgoing attachment-sta
 | `update_draft` | `update_draft` | Retained; preserves existing attachments on native Proton drafts when revising headers or body text and moves the superseded draft to `Trash` via `UID MOVE`. |
 | (none) | `delete_draft` | Added; verifies an exact unique `Message-ID` inside `Drafts` and moves it to `Trash` via `UID MOVE` (never `EXPUNGE`). |
 | (none) | `move_message` | Added; moves one UID between validated folders via `UID MOVE` without any `COPY` plus `\Deleted` plus `EXPUNGE` fallback. |
+| (none) | `plan_bulk_move` | Added; previews sender-filtered (`addr` or `@domain`) bulk moves via `BODY.PEEK`, capping at the oldest 1,000 matches, returning 25 evenly spaced samples, and issuing a 15-minute single-use in-memory `plan_id` bound to exact UIDs and `UIDVALIDITY`. |
+| (none) | `execute_bulk_move` | Added; executes a single-use `plan_id` after verifying `expected_count` and `UIDVALIDITY` via `UID MOVE` batches of 100 and appends `Message-ID`-only records to `0600` `bulk_moves.jsonl`. |
+| (none) | `undo_bulk_move` | Added; restores a recorded `batch_id` from `target_folder` back to `source_folder` by exact unique `Message-ID` via `UID MOVE` batches of 100. |
+| (none) | `get_unsubscribe_info` | Added; parses RFC 2369 `List-Unsubscribe`, RFC 8058 `List-Unsubscribe-Post` one-click headers, and `Authentication-Results` via `BODY.PEEK` with all URLs nonce-wrapped as untrusted data. |
 | (none) | `set_flags` | Added; mutates only `\Seen` and `\Flagged` via `UID STORE` (never `\Deleted`). |
 | (none) | `apply_label` | Added; copies one UID into an existing Proton `Labels/...` folder via `UID COPY`. |
 

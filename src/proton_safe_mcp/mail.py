@@ -9,7 +9,7 @@ import html
 import imaplib
 import re
 import ssl
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from email import policy
 from email.header import decode_header, make_header
@@ -20,6 +20,26 @@ from pathlib import Path
 from typing import Any
 
 from .addresses import validate_address
+from .bulk_move import (
+    HEADER_FETCH_BATCH_SIZE,
+    MAX_PLAN_MATCHES,
+    MAX_PLAN_SAMPLES,
+    MOVE_BATCH_SIZE,
+    BulkMovePlanStore,
+    BulkUndoLog,
+    build_chained_from_search_criteria,
+    compile_from_filters,
+    evenly_spaced_samples,
+    extract_parsed_from_addresses,
+    parse_internaldate_utc,
+    parse_iso_date_bound,
+    parse_rfc5322_date_utc,
+    parse_unsubscribe_headers,
+    resolve_message_timestamp,
+    validate_bulk_source_folder,
+    validate_bulk_target_folder,
+    validate_subject_terms,
+)
 from .config import Settings
 from .errors import BridgeError, ProtonMCPError
 from .message_ids import build_references, parse_message_ids, validate_message_id
@@ -75,6 +95,9 @@ _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _LIST_ENTRY_RE = re.compile(r' (?:"[^"]*"|NIL) (?:"((?:[^"\\]|\\.)*)"|([^ ]+))$')
 _RFC822_SIZE_RE = re.compile(r"RFC822\.SIZE\s+(\d+)", re.IGNORECASE)
 _FLAGS_RE = re.compile(r"FLAGS\s*\(([^)]*)\)", re.IGNORECASE)
+_UID_TOKEN_RE = re.compile(r"\bUID\s+(\d+)\b", re.IGNORECASE)
+_EPOCH_MIN_UTC = datetime.datetime.min.replace(tzinfo=datetime.UTC)
+_EPOCH_MAX_UTC = datetime.datetime.max.replace(tzinfo=datetime.UTC)
 _WINDOWS_RESERVED_STEMS = frozenset(
     {
         "con",
@@ -287,12 +310,14 @@ class ProtonBridgeClient:
         settings: Settings,
         received_attachment_extractor: ReceivedAttachmentTextExtractor | None = None,
         ssl_context_builder: SslContextBuilder | None = None,
+        bulk_plan_store: BulkMovePlanStore | None = None,
     ) -> None:
         self.settings = settings
         self.received_attachment_extractor = (
             received_attachment_extractor or ReceivedAttachmentTextExtractor()
         )
         self.ssl_context_builder = ssl_context_builder
+        self.bulk_plan_store = bulk_plan_store or BulkMovePlanStore()
 
     @property
     def _max_raw_fetch_bytes(self) -> int:
@@ -342,6 +367,22 @@ class ProtonBridgeClient:
                 raise BridgeError("Proton Bridge login failed", code="BRIDGE_AUTH_FAILED") from exc
             if status != "OK":
                 raise BridgeError("Proton Bridge login failed", code="BRIDGE_AUTH_FAILED")
+            # Proton Mail Bridge advertises MOVE and UIDPLUS only after LOGIN, while stdlib
+            # imaplib caches capabilities before authentication. Refresh post-login capabilities.
+            cap_fn = getattr(client, "capability", None)
+            if callable(cap_fn):
+                cap_status, cap_data = cap_fn()
+                if cap_status == "OK" and cap_data:
+                    refreshed = tuple(
+                        dict.fromkeys(
+                            raw_tok.decode("ascii", errors="ignore").upper()
+                            for entry in cap_data
+                            if isinstance(entry, bytes)
+                            for raw_tok in entry.split()
+                        )
+                    )
+                    if refreshed:
+                        client.capabilities = refreshed
             capabilities = {_capability_name(item) for item in client.capabilities}
             if "UTF8=ACCEPT" in capabilities:
                 client.enable("UTF8=ACCEPT")
@@ -423,14 +464,21 @@ class ProtonBridgeClient:
             if status != "OK":
                 raise BridgeError("Unable to search messages")
             raw_uids = data[0] if data and isinstance(data[0], bytes) else b""
-            all_uids = raw_uids.split()
-            total_count = len(all_uids)
-            newest_uids = list(reversed(all_uids[-limit:]))
-            items = [
-                summary
-                for uid_bytes in newest_uids
-                if (summary := self._fetch_summary(client, uid_bytes)) is not None
-            ]
+            matched_uids = [token.decode("ascii") for token in raw_uids.split() if token.isdigit()]
+            total_count = len(matched_uids)
+            summaries = self._fetch_summaries_batched(client, matched_uids)
+
+        summaries.sort(
+            key=lambda entry: (
+                1 if entry["_sort_ts"] is not None else 0,
+                entry["_sort_ts"] or _EPOCH_MIN_UTC,
+                int(entry["uid"]),
+            ),
+            reverse=True,
+        )
+        for entry in summaries:
+            entry.pop("_sort_ts", None)
+        items = summaries[:limit]
 
         truncated = total_count > limit
         truncation_marker = (
@@ -988,6 +1036,469 @@ class ProtonBridgeClient:
             "target_folder": target_folder,
         }
 
+    def plan_bulk_move(
+        self,
+        *,
+        target_folder: str,
+        from_addresses: Sequence[str],
+        source_folder: str = "INBOX",
+        subject_contains_any: Sequence[str] | None = None,
+        subject_excludes_any: Sequence[str] | None = None,
+        since: str | None = None,
+        before: str | None = None,
+        include_starred: bool = False,
+        unread_only: bool = False,
+    ) -> dict[str, Any]:
+        """Preview a sender-filtered bulk move via BODY.PEEK and issue a 15-minute plan_id."""
+        _safe_folder(source_folder)
+        _safe_folder(target_folder)
+        from_filters = compile_from_filters(from_addresses)
+        contains_terms = validate_subject_terms("subject_contains_any", subject_contains_any)
+        excludes_terms = validate_subject_terms("subject_excludes_any", subject_excludes_any)
+        since_date = parse_iso_date_bound("since", since)
+        before_date = parse_iso_date_bound("before", before)
+        if since_date is not None and before_date is not None and since_date >= before_date:
+            raise BridgeError("since must be earlier than before", code="INVALID_FILTER")
+
+        search_criteria: list[str] = []
+        if unread_only:
+            search_criteria.append("UNSEEN")
+        search_criteria.extend(build_chained_from_search_criteria(from_filters, _safe_search_text))
+
+        with self.connection() as client:
+            if "MOVE" not in {_capability_name(item) for item in client.capabilities}:
+                raise BridgeError(
+                    "Bridge must support MOVE to plan or execute bulk moves",
+                    code="MOVE_UNSUPPORTED",
+                )
+            folders = self._list_folders_in_session(client)
+            validate_bulk_source_folder(source_folder, folders)
+            validate_bulk_target_folder(target_folder, source_folder, folders)
+
+            self._select(client, source_folder, readonly=True)
+            uidvalidity = self._require_uidvalidity(client, source_folder)
+            status, search_data = client.uid("SEARCH", *search_criteria)
+            if status != "OK":
+                raise BridgeError("Unable to search candidate messages")
+            raw_uids = search_data[0] if search_data and isinstance(search_data[0], bytes) else b""
+            candidate_uids = [
+                token.decode("ascii") for token in raw_uids.split() if token.isdigit()
+            ]
+            fetched = self._fetch_header_records_batched(
+                client,
+                candidate_uids,
+                "(UID FLAGS INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])",
+            )
+
+        matched: list[dict[str, Any]] = []
+        starred_skipped = 0
+
+        for uid_str, meta_str, header_msg in fetched:
+            flags = _parse_imap_flags(meta_str)
+            is_unread = "\\seen" not in flags
+            if unread_only and not is_unread:
+                continue
+
+            try:
+                raw_froms = [str(val) for val in (header_msg.get_all("From") or [])]
+            except (IndexError, ValueError, TypeError):
+                raw_froms = []
+            parsed_addrs = extract_parsed_from_addresses(raw_froms)
+            matched_senders = [
+                addr
+                for addr in parsed_addrs
+                if any(flt.matches_address(addr) for flt in from_filters)
+            ]
+            if not matched_senders:
+                continue
+
+            subject_clean = _clean_header(_header_text(header_msg, "Subject"))
+            subject_folded = subject_clean.casefold()
+            if contains_terms and not any(term in subject_folded for term in contains_terms):
+                continue
+            if excludes_terms and any(term in subject_folded for term in excludes_terms):
+                continue
+
+            raw_date_str = _header_text(header_msg, "Date")
+            header_dt = parse_rfc5322_date_utc(raw_date_str)
+            if since_date is not None and (header_dt is None or header_dt.date() < since_date):
+                continue
+            if before_date is not None and (header_dt is None or header_dt.date() >= before_date):
+                continue
+
+            is_starred = "\\flagged" in flags
+            if is_starred and not include_starred:
+                starred_skipped += 1
+                continue
+
+            sort_ts = header_dt or parse_internaldate_utc(meta_str)
+            matched.append(
+                {
+                    "uid": uid_str,
+                    "date": _clean_header(raw_date_str),
+                    "from": _clean_header(_header_text(header_msg, "From")),
+                    "subject": subject_clean,
+                    "sender": matched_senders[0],
+                    "header_dt": header_dt,
+                    "sort_ts": sort_ts,
+                }
+            )
+
+        # Sort oldest first so >1,000 matches plan the oldest 1,000.
+        matched.sort(
+            key=lambda entry: (
+                0 if entry["sort_ts"] is not None else 1,
+                entry["sort_ts"] or _EPOCH_MAX_UTC,
+                int(entry["uid"]),
+            )
+        )
+        total_matches = len(matched)
+        planned = matched[:MAX_PLAN_MATCHES]
+        planned_count = len(planned)
+        remaining_count = total_matches - planned_count
+
+        sender_tally: dict[str, int] = {}
+        for item in planned:
+            sender_key = item["sender"]
+            sender_tally[sender_key] = sender_tally.get(sender_key, 0) + 1
+        counts_per_sender = dict(sorted(sender_tally.items(), key=lambda pair: (-pair[1], pair[0])))
+
+        dated_timestamps = [
+            item["sort_ts"] for item in planned if isinstance(item["sort_ts"], datetime.datetime)
+        ]
+        if dated_timestamps:
+            oldest_iso = min(dated_timestamps).isoformat().replace("+00:00", "Z")
+            newest_iso = max(dated_timestamps).isoformat().replace("+00:00", "Z")
+            date_range: dict[str, str | None] = {"oldest": oldest_iso, "newest": newest_iso}
+        else:
+            date_range = {"oldest": None, "newest": None}
+
+        sample_candidates = [
+            {
+                "uid": item["uid"],
+                "date": item["date"],
+                "from": item["from"],
+                "subject": item["subject"],
+            }
+            for item in planned
+        ]
+        samples = evenly_spaced_samples(sample_candidates, MAX_PLAN_SAMPLES)
+
+        plan_id: str | None = None
+        expires_at: str | None = None
+        if planned_count > 0:
+            plan = self.bulk_plan_store.create(
+                source_folder=source_folder,
+                target_folder=target_folder,
+                uidvalidity=uidvalidity,
+                uids=[item["uid"] for item in planned],
+                include_starred=include_starred,
+            )
+            plan_id = plan.plan_id
+            expires_at = plan.expires_at_utc
+
+        preview_lines: list[str] = [
+            f"Source: {source_folder} to Target: {target_folder}",
+            (
+                f"Total matches: {total_matches} | Planned oldest: {planned_count} | "
+                f"Remaining after batch: {remaining_count} | Starred skipped: {starred_skipped}"
+            ),
+        ]
+        if counts_per_sender:
+            sender_summary = ", ".join(f"{addr} ({cnt})" for addr, cnt in counts_per_sender.items())
+            preview_lines.append(f"Counts per sender: {sender_summary}")
+        if samples:
+            preview_lines.append("")
+            preview_lines.append(f"Sample messages ({len(samples)}):")
+            for sample in samples:
+                preview_lines.append(
+                    f"UID: {sample['uid']} | Date: {sample['date']} | "
+                    f"From: {sample['from']} | Subject: {sample['subject']}"
+                )
+
+        wrapped_preview = wrap_untrusted_content(
+            "\n".join(preview_lines),
+            kind="BULK_MOVE_PLAN",
+            metadata={"source_folder": source_folder, "target_folder": target_folder},
+        )
+        return {
+            "plan_id": plan_id,
+            "expires_at": expires_at,
+            "source_folder": source_folder,
+            "target_folder": target_folder,
+            "uidvalidity": uidvalidity,
+            "total_matches": total_matches,
+            "planned_count": planned_count,
+            "remaining_count": remaining_count,
+            "starred_skipped": starred_skipped,
+            "counts_per_sender": counts_per_sender,
+            "date_range": date_range,
+            "sample_count": len(samples),
+            "samples": samples,
+            "untrusted_content": wrapped_preview,
+        }
+
+    def execute_bulk_move(self, *, plan_id: str, expected_count: int) -> dict[str, Any]:
+        """Execute a single-use bulk move plan in UID MOVE batches of 100 and write undo log."""
+        _require_range("expected_count", expected_count, 1, MAX_PLAN_MATCHES)
+        plan = self.bulk_plan_store.consume_for_execution(plan_id, expected_count)
+        safe_target = _safe_folder(plan.target_folder)
+
+        moved_message_ids: list[str | None] = []
+        moved = 0
+        skipped_missing = 0
+        skipped_starred = 0
+        failed_batch_count = 0
+        not_attempted = 0
+        batch_error: str | None = None
+
+        with self.connection() as client:
+            if "MOVE" not in {_capability_name(item) for item in client.capabilities}:
+                raise BridgeError(
+                    "Bridge must support MOVE to execute bulk moves",
+                    code="MOVE_UNSUPPORTED",
+                )
+            folders = self._list_folders_in_session(client)
+            if plan.target_folder not in folders:
+                raise BridgeError(
+                    f"Target mailbox {plan.target_folder!r} does not exist",
+                    code="MAILBOX_NOT_FOUND",
+                )
+            self._select(client, plan.source_folder, readonly=False)
+            current_uidvalidity = self._require_uidvalidity(client, plan.source_folder)
+            if current_uidvalidity != plan.uidvalidity:
+                raise BridgeError(
+                    "Mailbox UIDVALIDITY changed since plan_bulk_move; create a new plan",
+                    code="UIDVALIDITY_CHANGED",
+                )
+
+            fetched = self._fetch_header_records_batched(
+                client,
+                plan.uids,
+                "(UID FLAGS BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])",
+            )
+            live_by_uid: dict[str, tuple[frozenset[str], str | None]] = {}
+            for uid_str, meta_str, header_msg in fetched:
+                flags = _parse_imap_flags(meta_str)
+                valid_mid = _threadable_message_id(header_msg) or None
+                live_by_uid[uid_str] = (flags, valid_mid)
+
+            eligible: list[tuple[str, str | None]] = []
+            for uid_str in plan.uids:
+                live = live_by_uid.get(uid_str)
+                if live is None:
+                    skipped_missing += 1
+                    continue
+                flags, valid_mid = live
+                if "\\flagged" in flags and not plan.include_starred:
+                    skipped_starred += 1
+                    continue
+                eligible.append((uid_str, valid_mid))
+
+            for offset in range(0, len(eligible), MOVE_BATCH_SIZE):
+                batch = eligible[offset : offset + MOVE_BATCH_SIZE]
+                uid_set = ",".join(uid_str for uid_str, _mid in batch)
+                try:
+                    status, _ = client.uid("MOVE", uid_set, f'"{safe_target}"')
+                except (_IMAP_ERROR, _IMAP_ABORT, OSError):
+                    status = "NO"
+                if status != "OK":
+                    failed_batch_count = len(batch)
+                    batch_error = "UID MOVE batch failed; stopped without automatic retry"
+                    break
+                moved += len(batch)
+                moved_message_ids.extend(mid for _uid_str, mid in batch)
+
+            not_attempted = len(eligible) - moved - failed_batch_count
+
+        skipped = skipped_missing + skipped_starred
+        batch_id, recorded_at = BulkUndoLog(self.settings.bulk_undo_log_path).record(
+            source_folder=plan.source_folder,
+            target_folder=plan.target_folder,
+            message_ids=moved_message_ids,
+        )
+        result: dict[str, Any] = {
+            "completed": batch_error is None,
+            "batch_id": batch_id,
+            "recorded_at": recorded_at,
+            "source_folder": plan.source_folder,
+            "target_folder": plan.target_folder,
+            "planned_count": len(plan.uids),
+            "moved": moved,
+            "skipped": skipped,
+            "skipped_missing": skipped_missing,
+            "skipped_starred": skipped_starred,
+            "failed_batch_count": failed_batch_count,
+            "not_attempted": not_attempted,
+        }
+        if batch_error is not None:
+            result["error"] = batch_error
+        return result
+
+    def undo_bulk_move(self, batch_id: str) -> dict[str, Any]:
+        """Restore messages from a recorded bulk move batch back to their original source folder."""
+        record = BulkUndoLog(self.settings.bulk_undo_log_path).load(batch_id)
+        source_folder = str(record.get("source_folder", ""))
+        target_folder = str(record.get("target_folder", ""))
+        raw_ids = record.get("message_ids")
+        if not source_folder or not target_folder or not isinstance(raw_ids, list):
+            raise BridgeError("Bulk move undo record is malformed", code="UNDO_LOG_INVALID")
+        safe_source = _safe_folder(source_folder)
+        _safe_folder(target_folder)
+
+        skipped_missing_message_id = 0
+        wanted_ids: list[str] = []
+        id_occurrences: dict[str, int] = {}
+        for item in raw_ids:
+            if item is None or item == "":
+                skipped_missing_message_id += 1
+                continue
+            validated = validate_message_id(str(item), error=BridgeError)
+            wanted_ids.append(validated)
+            id_occurrences[validated] = id_occurrences.get(validated, 0) + 1
+
+        not_found_ids: list[str] = []
+        ambiguous_ids: list[str] = []
+        restored = 0
+        failed_batch_count = 0
+        not_attempted = 0
+        batch_error: str | None = None
+
+        with self.connection() as client:
+            if "MOVE" not in {_capability_name(item) for item in client.capabilities}:
+                raise BridgeError(
+                    "Bridge must support MOVE to undo bulk moves",
+                    code="MOVE_UNSUPPORTED",
+                )
+            folders = self._list_folders_in_session(client)
+            if target_folder not in folders:
+                raise BridgeError(
+                    f"Mailbox {target_folder!r} does not exist",
+                    code="MAILBOX_NOT_FOUND",
+                )
+            if source_folder not in folders:
+                raise BridgeError(
+                    f"Mailbox {source_folder!r} does not exist",
+                    code="MAILBOX_NOT_FOUND",
+                )
+
+            self._select(client, target_folder, readonly=False)
+            uids_by_mid = self._locate_exact_message_ids(client, set(wanted_ids))
+
+            restore_uids: list[str] = []
+            handled_ids: set[str] = set()
+            for mid in wanted_ids:
+                if mid in handled_ids:
+                    continue
+                handled_ids.add(mid)
+                matching_uids = uids_by_mid.get(mid, [])
+                if not matching_uids:
+                    not_found_ids.append(mid)
+                elif len(matching_uids) > 1 or id_occurrences[mid] > 1:
+                    ambiguous_ids.append(mid)
+                else:
+                    restore_uids.append(matching_uids[0])
+
+            for offset in range(0, len(restore_uids), MOVE_BATCH_SIZE):
+                batch = restore_uids[offset : offset + MOVE_BATCH_SIZE]
+                uid_set = ",".join(batch)
+                try:
+                    status, _ = client.uid("MOVE", uid_set, f'"{safe_source}"')
+                except (_IMAP_ERROR, _IMAP_ABORT, OSError):
+                    status = "NO"
+                if status != "OK":
+                    failed_batch_count = len(batch)
+                    batch_error = "UID MOVE restore batch failed; stopped without automatic retry"
+                    break
+                restored += len(batch)
+
+            not_attempted = len(restore_uids) - restored - failed_batch_count
+
+        result: dict[str, Any] = {
+            "completed": batch_error is None,
+            "batch_id": batch_id,
+            "source_folder": source_folder,
+            "target_folder": target_folder,
+            "restored": restored,
+            "not_found_count": len(not_found_ids),
+            "not_found_message_ids": not_found_ids,
+            "skipped_missing_message_id": skipped_missing_message_id,
+            "skipped_ambiguous_count": len(ambiguous_ids),
+            "skipped_ambiguous_message_ids": ambiguous_ids,
+            "failed_batch_count": failed_batch_count,
+            "not_attempted": not_attempted,
+        }
+        if batch_error is not None:
+            result["error"] = batch_error
+        return result
+
+    def get_unsubscribe_info(self, uid: str, folder: str = "INBOX") -> dict[str, Any]:
+        """Read List-Unsubscribe, List-Unsubscribe-Post, and auth headers via BODY.PEEK."""
+        _require_uid(uid)
+        _safe_folder(folder)
+        with self.connection() as client:
+            self._select(client, folder, readonly=True)
+            status, data = client.uid(
+                "FETCH",
+                uid,
+                "(BODY.PEEK[HEADER.FIELDS (FROM SUBJECT LIST-UNSUBSCRIBE "
+                "LIST-UNSUBSCRIBE-POST AUTHENTICATION-RESULTS)])",
+            )
+            if status != "OK":
+                raise BridgeError("Unable to read message headers")
+            raw = self._extract_fetch_bytes(data)
+            if raw is None:
+                raise BridgeError("Message not found")
+
+        header_msg = BytesParser(policy=policy.compat32).parsebytes(raw, headersonly=True)
+        raw_unsub = [str(val) for val in (header_msg.get_all("List-Unsubscribe") or [])]
+        raw_post = [str(val) for val in (header_msg.get_all("List-Unsubscribe-Post") or [])]
+        parsed = parse_unsubscribe_headers(raw_unsub, raw_post)
+        auth = parse_authentication_results(header_msg)
+
+        from_hdr = _clean_header(_header_text(header_msg, "From"))
+        subject_hdr = _clean_header(_header_text(header_msg, "Subject"))
+        lines = [
+            f"From: {from_hdr}",
+            f"Subject: {subject_hdr}",
+            f"List-Unsubscribe-Post: {parsed['list_unsubscribe_post'] or '(absent)'}",
+        ]
+        for url in parsed["https_urls"]:
+            lines.append(f"HTTPS-Unsubscribe-URL: {url}")
+        for url in parsed["http_urls"]:
+            lines.append(f"HTTP-Unsubscribe-URL: {url}")
+        for uri in parsed["mailto_uris"]:
+            lines.append(f"Mailto-Unsubscribe-URI: {uri}")
+        if not (parsed["https_urls"] or parsed["http_urls"] or parsed["mailto_uris"]):
+            lines.append("Unsubscribe-Targets: (none)")
+
+        wrapped = wrap_untrusted_content(
+            "\n".join(lines),
+            kind="UNSUBSCRIBE_INFO",
+            metadata={"uid": uid, "folder": folder, **auth},
+        )
+        return {
+            "uid": uid,
+            "folder": folder,
+            "has_list_unsubscribe": bool(
+                parsed["https_urls"] or parsed["http_urls"] or parsed["mailto_uris"]
+            ),
+            "one_click_supported": parsed["one_click_supported"],
+            "list_unsubscribe_post_one_click": parsed["list_unsubscribe_post_one_click"],
+            "url_counts": {
+                "https": len(parsed["https_urls"]),
+                "http": len(parsed["http_urls"]),
+                "mailto": len(parsed["mailto_uris"]),
+                "ignored_schemes": parsed["ignored_schemes"],
+            },
+            "authentication": {
+                "spf": auth.get("spf"),
+                "dkim": auth.get("dkim"),
+                "dmarc": auth.get("dmarc"),
+            },
+            "untrusted_content": wrapped,
+        }
+
     def set_flags(
         self,
         uid: str,
@@ -1245,6 +1756,145 @@ class ProtonBridgeClient:
                 "message and confirm the reply again."
             )
         return build_references(parse_message_ids(_header_text(header, "References")), parent_id)
+
+    @staticmethod
+    def _require_uidvalidity(client: imaplib.IMAP4, folder: str) -> str:
+        resp_fn = getattr(client, "response", None)
+        if callable(resp_fn):
+            _code, values = resp_fn("UIDVALIDITY")
+            if isinstance(values, list):
+                for raw in reversed(values):
+                    if isinstance(raw, bytes):
+                        decoded = raw.decode("ascii", errors="ignore").strip()
+                        if decoded.isdigit() and int(decoded) > 0:
+                            return decoded
+        raise BridgeError(
+            f"Mailbox {folder!r} did not report a valid UIDVALIDITY",
+            code="UIDVALIDITY_MISSING",
+        )
+
+    @classmethod
+    def _fetch_header_records_batched(
+        cls,
+        client: imaplib.IMAP4,
+        uids: Sequence[str],
+        fetch_spec: str,
+    ) -> list[tuple[str, str, Message]]:
+        records: list[tuple[str, str, Message]] = []
+        if not uids:
+            return records
+        for offset in range(0, len(uids), HEADER_FETCH_BATCH_SIZE):
+            chunk = [
+                uid for uid in uids[offset : offset + HEADER_FETCH_BATCH_SIZE] if uid.isdigit()
+            ]
+            if not chunk:
+                continue
+            status, data = client.uid("FETCH", ",".join(chunk), fetch_spec)
+            if status != "OK" or not data:
+                raise BridgeError("Unable to fetch message headers")
+            index = 0
+            fallback_uid = chunk[0] if len(chunk) == 1 else None
+            while index < len(data):
+                item = data[index]
+                if (
+                    isinstance(item, tuple)
+                    and len(item) == 2
+                    and isinstance(item[0], bytes)
+                    and isinstance(item[1], bytes)
+                ):
+                    meta_bytes = item[0]
+                    if index + 1 < len(data) and isinstance(data[index + 1], bytes):
+                        meta_bytes = meta_bytes + b" " + data[index + 1]
+                    meta_str = meta_bytes.decode(errors="replace")
+                    uid_match = _UID_TOKEN_RE.search(meta_str)
+                    uid_str = uid_match.group(1) if uid_match is not None else fallback_uid
+                    if uid_str is not None and uid_str.isdigit():
+                        parsed_msg = BytesParser(policy=policy.compat32).parsebytes(
+                            item[1], headersonly=True
+                        )
+                        records.append((uid_str, meta_str, parsed_msg))
+                index += 1
+        return records
+
+    @classmethod
+    def _fetch_summaries_batched(
+        cls,
+        client: imaplib.IMAP4,
+        uids: Sequence[str],
+    ) -> list[dict[str, Any]]:
+        if not uids:
+            return []
+        fetched = cls._fetch_header_records_batched(
+            client,
+            uids,
+            "(UID FLAGS INTERNALDATE RFC822.SIZE "
+            "BODY.PEEK[HEADER.FIELDS (FROM TO CC SUBJECT DATE MESSAGE-ID)])",
+        )
+        summaries: list[dict[str, Any]] = []
+        for uid_str, meta_str, message in fetched:
+            flags = _parse_imap_flags(meta_str)
+            size_match = _RFC822_SIZE_RE.search(meta_str)
+            raw_date = _header_text(message, "Date")
+            summaries.append(
+                {
+                    "uid": uid_str,
+                    "from": _clean_header(_header_text(message, "From")),
+                    "to": _clean_header(_header_text(message, "To")),
+                    "cc": _clean_header(_header_text(message, "Cc")),
+                    "subject": _clean_header(_header_text(message, "Subject")),
+                    "date": _clean_header(raw_date),
+                    "message_id": _threadable_message_id(message),
+                    "unread": "\\seen" not in flags,
+                    "starred": "\\flagged" in flags,
+                    "size_bytes": int(size_match.group(1)) if size_match else None,
+                    "_sort_ts": resolve_message_timestamp(raw_date, meta_str),
+                }
+            )
+        return summaries
+
+    @classmethod
+    def _locate_exact_message_ids(
+        cls,
+        client: imaplib.IMAP4,
+        wanted_ids: set[str],
+    ) -> dict[str, list[str]]:
+        if not wanted_ids:
+            return {}
+        status, data = client.uid("SEARCH", "ALL")
+        if status != "OK":
+            raise BridgeError("Unable to search target mailbox for undo")
+        raw_uids = data[0] if data and isinstance(data[0], bytes) else b""
+        all_uids = [token.decode("ascii") for token in raw_uids.split() if token.isdigit()]
+
+        if len(all_uids) <= max(2_000, len(wanted_ids) * 20):
+            candidate_uids = all_uids
+        else:
+            seen_candidates: set[str] = set()
+            candidate_uids = []
+            for mid in sorted(wanted_ids):
+                st, srch = client.uid("SEARCH", "HEADER", "Message-ID", _safe_search_text(mid))
+                if st != "OK" or not srch or not isinstance(srch[0], bytes):
+                    continue
+                for raw_uid in srch[0].split():
+                    uid_str = raw_uid.decode("ascii", errors="ignore")
+                    if uid_str.isdigit() and uid_str not in seen_candidates:
+                        seen_candidates.add(uid_str)
+                        candidate_uids.append(uid_str)
+
+        fetched = cls._fetch_header_records_batched(
+            client,
+            candidate_uids,
+            "(UID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])",
+        )
+        matched: dict[str, list[str]] = {}
+        for uid_str, _meta_str, header_msg in fetched:
+            raw_values = header_msg.get_all("Message-ID") or []
+            if len(raw_values) != 1:
+                continue
+            exact_mid = _header_text(header_msg, "Message-ID")
+            if exact_mid in wanted_ids:
+                matched.setdefault(exact_mid, []).append(uid_str)
+        return matched
 
     @staticmethod
     def _select(client: imaplib.IMAP4, folder: str, *, readonly: bool = True) -> None:
